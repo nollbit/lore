@@ -5,6 +5,7 @@
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::Response;
+use lore_base::test_util::closed_port_url;
 use lore_transport::Authentication;
 use lore_transport::ProtocolError;
 use lore_transport::auth::oidc;
@@ -125,14 +126,9 @@ async fn an_unavailable_provider_fails_the_revocation() {
     assert!(failed.to_string().contains("503"), "{failed}");
 }
 
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
-    listener.local_addr().expect("the bound address").port()
-}
-
 #[tokio::test]
 async fn an_unreachable_revocation_endpoint_is_disconnected() {
-    let endpoint_base = format!("http://127.0.0.1:{}", closed_port());
+    let endpoint_base = closed_port_url("http");
     let provider =
         spawn_recording_provider(move |issuer, _, _| json(&document(issuer, &endpoint_base))).await;
 

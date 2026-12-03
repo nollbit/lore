@@ -63,6 +63,7 @@ use zerocopy::IntoBytes;
 
 use crate::Address;
 use crate::Context;
+use crate::FlushOptions;
 use crate::Fragment;
 use crate::FragmentFlags;
 use crate::FragmentReference;
@@ -438,10 +439,11 @@ pub struct ImmutableStoreGroup {
     pub pending_level: std::sync::atomic::AtomicUsize,
     /// Forces the bucket-file writes for this group to be serial.
     ///
-    /// `flush_all` holds it for a whole group flush so that the fan-out check, the
-    /// `committed_level` read that selects the commit path, and the writes are one
-    /// atomic unit. Every other writer (the delayed flush, the evictor, the
-    /// compactor, the packfile upgrade) takes it only around its own bucket write.
+    /// `flush_all` holds it for the whole group flush, making the fan-out check, the
+    /// `committed_level` read that selects the commit path, and the writes one atomic unit. A
+    /// delayed flush that writes the whole group does the same. Otherwise, writers (the delayed
+    /// flush, the evictor, the compactor, the packfile upgrade) take it only around their own
+    /// bucket writes.
     ///
     /// Without it, an overlapping flush can observe a half-finished level transition
     /// and take the regular path while a two-phase commit is still pending. The
@@ -451,7 +453,7 @@ pub struct ImmutableStoreGroup {
     /// Locking the rename alone would not help: the snapshot it publishes is taken
     /// before the rename, so the two paths must not interleave at all.
     ///
-    /// Scope is deliberately narrow outside `flush_all` because
+    /// Scope is deliberately narrow outside the whole-group flushes because
     /// `compact_group_packfiles` calls `evict_group_sized`, and a `tokio::sync::Mutex`
     /// is not reentrant - a per-function guard would self-deadlock.
     pub flush_lock: Arc<Mutex<()>>,
@@ -606,19 +608,19 @@ pub struct LocalImmutableStoreFailureGenerator {
     miss_fragment_writes: HashSet<Hash>,
     /// Hashes whose first write fails, from `LORE_REFUSE_FRAGMENT_WRITES`.
     refuse_fragment_writes: parking_lot::Mutex<HashSet<Hash>>,
+    /// Whether every copy returns `SlowDown`, set by `LORE_THROTTLE_COPIES=1`.
+    throttle_copies: bool,
 }
 
 #[cfg(feature = "failure_generator")]
 impl LocalImmutableStoreFailureGenerator {
     /// The hashes the environment variable `name` lists, separated by commas.
     fn hashes_from_env(name: &str) -> HashSet<Hash> {
-        std::env::var(name)
-            .map(|val| {
-                val.split(",")
-                    .filter_map(|hash| Hash::from_str(hash.trim()).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
+        std::env::var(name).map_or_default(|val| {
+            val.split(",")
+                .filter_map(|hash| Hash::from_str(hash.trim()).ok())
+                .collect()
+        })
     }
 }
 
@@ -650,6 +652,35 @@ impl Drop for GcStopRequest<'_> {
     }
 }
 
+/// Holds back a disk-backed store's background index writes while it lives: a delayed group flush
+/// that wakes, or an eviction pass that ends, meanwhile writes nothing and leaves its buckets
+/// flagged. The store's explicit flushes write as they do without it. As the last hold on the
+/// store drops, the store schedules the delayed flush of each group still flagged, as an eviction
+/// pass of a store that defers its eviction writes does, unless its garbage collection was asked
+/// to stop. Until they are written, flagged buckets keep the store's flock.
+pub struct BackgroundFlushHold {
+    store: Weak<LocalImmutableStore>,
+}
+
+impl Drop for BackgroundFlushHold {
+    fn drop(&mut self) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        if store
+            .background_flush_holds
+            .fetch_sub(1, atomic::Ordering::Relaxed)
+            == 1
+            && !store.gc_stop_requested()
+        {
+            atomic::fence(atomic::Ordering::SeqCst);
+            drop(lore_base::lore_spawn!(async move {
+                store.schedule_eviction_flushes(true).await;
+            }));
+        }
+    }
+}
+
 #[lore_macro::test_pub]
 pub struct LocalImmutableStore {
     info: RwLock<ImmutableStoreInfo>,
@@ -670,11 +701,14 @@ pub struct LocalImmutableStore {
     /// Stop requests outstanding; callers overlap, so the stop stays raised until the last
     /// of them has drained.
     stop_requests: AtomicUsize,
+    /// The [`BackgroundFlushHold`]s on this store.
+    background_flush_holds: AtomicUsize,
     /// Bytes reclaimed by the compaction step in progress, accumulated across its groups
     /// and reset as the step starts. Reported in the compaction-end callback.
     compaction_reclaimed: AtomicU64,
     deserialize_all: Semaphore,
     deserialized_all: AtomicBool,
+    background_flushes: crate::local::background_flush::BackgroundFlushes,
     settings: ImmutableStoreSettings,
     instruments: StoreInstruments,
     /// Per-store running totals collected as data is loaded from disk; drive the
@@ -734,12 +768,25 @@ pub struct ImmutableStoreSettings {
     pub flush_background: bool,
     /// Flush delay in seconds
     pub flush_delay_seconds: u64,
+    /// Defers writing buckets changed by a capacity eviction pass to each group's delayed flush.
+    /// Flushes are spread across one flush delay. This requires `flush_background` and applies
+    /// only to passes that do not sync; compaction's size-driven eviction still writes as it goes.
+    /// With this setting, every delayed flush with changes writes the whole group if it is below
+    /// the full bucket layout, fanning it out where needed. Unwritten buckets hold the store's
+    /// flock until they are written, so this suits a process that holds its store for its entire
+    /// lifetime. The default is `false`.
+    pub defer_eviction_flush: bool,
     /// Eviction target capacity as a percentage of the max capacity (0-100)
     pub target_capacity_percentage: usize,
     /// Compaction target size as a percentage of the max size (0-100)
     pub target_size_percentage: usize,
     /// Number of groups done in parallel during compaction (1-256)
     pub compaction_parallel_groups: usize,
+    /// Most delayed group flushes in flight at once, or `None` for no cap. It limits only how
+    /// many groups write at once: delayed flushes run either way. A group past the cap waits for
+    /// its turn after its delay, in the order the groups became due. Explicit flushes are not
+    /// capped. The default is `None`.
+    pub max_parallel_background_flushes: Option<std::num::NonZeroUsize>,
     /// Verify writes by read back and rehash data
     pub verify_write: bool,
     /// Record the last access time of an entry on reads. Eviction and compaction rank by that
@@ -765,9 +812,11 @@ impl Default for ImmutableStoreSettings {
             isolate_partitions: false,
             flush_background: false,
             flush_delay_seconds: DEFAULT_FLUSH_DELAY_SECONDS,
+            defer_eviction_flush: false,
             target_capacity_percentage: 70,
             target_size_percentage: 70,
             compaction_parallel_groups: 8,
+            max_parallel_background_flushes: None,
             verify_write: false,
             atime: true,
             initial_fan_out_level: 1,
@@ -1305,11 +1354,11 @@ impl ImmutableStoreBucket {
         Ok(BucketFile::empty())
     }
 
-    /// Write the bucket to a temporary file renamed over `path`, so that a process stopped during
-    /// the write leaves the file it last wrote. The bucket is copied and its lock released before
-    /// the write, see [`ImmutableBucketWrite`]. With `sync_data`, the group's packfiles are synced
-    /// between the copy and the write, so that the file points only at payload bytes stored, and
-    /// the file is synced before the rename and its directory after. Without, the file records the
+    /// Write the bucket to `path` as `options` asks, see
+    /// [`crate::local::fan_out::write_bucket_file`]. The bucket is copied and its lock released
+    /// before the write, see [`ImmutableBucketWrite`]. With `sync_data`, the group's packfiles are
+    /// synced between the copy and the write, so that the file points only at payload bytes
+    /// stored, and the file is synced and its directory after. Without, the file records the
     /// sizes of the packfiles a crash could leave shorter than an entry pointing into them, see
     /// [`crate::PackStore::unsettled_sizes`], or, when it cannot, see [`recordable_sizes`], the
     /// packfiles are synced as with `sync_data`.
@@ -1319,7 +1368,7 @@ impl ImmutableStoreBucket {
         bucket_index: usize,
         path: PathBuf,
         changed: bool,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalImmutableStoreError> {
         // A failed write re-arms the flag it claimed, so a bucket flushed only for its access
         // stamps stays a stamp rather than becoming a change that keeps the store claimed.
@@ -1349,7 +1398,7 @@ impl ImmutableStoreBucket {
         // The sizes are held across one await, with no future around it: held across more, or a
         // larger one, they would make this the largest state of the future.
         let mut recorded = false;
-        if !sync_data {
+        if !options.sync_data {
             let mut sizes = [PackfileSize::default(); 1 + TRAILER_SIZES];
             let unsettled = group.packstore.unsettled_sizes(&mut sizes).await;
             if let Some(sizes) = recordable_sizes(&sizes, unsettled) {
@@ -1377,17 +1426,15 @@ impl ImmutableStoreBucket {
         let completion = crate::local::fan_out::write_share(&group.writes);
         #[cfg(feature = "test-util")]
         let completion = crate::test_util::park_store_write(completion).await;
-        lore_io::IoDriver::global()
-            .write_file_segments_atomic(
-                crate::local::fan_out::temporary_path(&path),
-                path,
-                &file_options,
-                contents,
-                sync_data,
-                completion,
-            )
-            .await
-            .internal("Failed to serialize storage bucket")?;
+        crate::local::fan_out::write_bucket_file(
+            path,
+            &file_options,
+            contents,
+            options,
+            completion,
+        )
+        .await
+        .internal("Failed to serialize storage bucket")?;
         failure_guard.success();
 
         Ok(())
@@ -1414,10 +1461,19 @@ impl ImmutableStoreBucket {
 
         let path = format_bucket_path(path, group_index, bucket_index);
 
-        let mut file = Self::deserialize_files(path).await?;
-        let cleared = group
-            .clear_lost_payloads(&mut file, group_index, bucket_index)
-            .await?;
+        let (file, cleared) = Result::from(timed!(
+            BUCKET_LOAD_LATENCY,
+            &ImmutableStoreInstrumentProvider::default()
+                .get_labels_for_operation_context("load_bucket"),
+            async {
+                let mut file = Self::deserialize_files(path).await?;
+                let cleared = group
+                    .clear_lost_payloads(&mut file, group_index, bucket_index)
+                    .await?;
+                Ok::<_, LocalImmutableStoreError>((file, cleared))
+            }
+            .await
+        ))?;
 
         self.sorted_index = file.sorted_index;
         self.entry = file.entry;
@@ -1445,7 +1501,7 @@ impl ImmutableStoreBucket {
         path: &Path,
         group_index: usize,
         bucket_index: usize,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalImmutableStoreError> {
         // An emptied bucket is written out like any other. Skipping it would leave the file it
         // was last written to on disk, and reopening the store would load the entries back.
@@ -1475,7 +1531,7 @@ impl ImmutableStoreBucket {
 
         let path = format_bucket_path(path, group_index, bucket_index);
 
-        Self::serialize_files(bucket, group, bucket_index, path, was_dirty, sync_data).await
+        Self::serialize_files(bucket, group, bucket_index, path, was_dirty, options).await
     }
 
     /// Serialize the bucket to its `.new` twin during a fan-out commit. Differs from the regular
@@ -1493,7 +1549,7 @@ impl ImmutableStoreBucket {
         path: &Path,
         group_index: usize,
         bucket_index: usize,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalImmutableStoreError> {
         let _lock = bucket.serialize_lock.clone().lock_owned().await;
 
@@ -1507,7 +1563,7 @@ impl ImmutableStoreBucket {
             PathBuf::from(p)
         };
 
-        Self::serialize_files(bucket, group, bucket_index, new_path, true, sync_data).await
+        Self::serialize_files(bucket, group, bucket_index, new_path, true, options).await
     }
 }
 
@@ -1608,8 +1664,24 @@ impl ImmutableStoreGroup {
         !self.fan_out_uncommitted() && !(0..self.dirty.len()).any(|bucket| self.needs_flush(bucket))
     }
 
-    /// Writes out the group's flagged buckets after `delay` seconds, each after rolling forward a
-    /// fan-out commit the group left pending and committing a level marker it has yet to write.
+    /// Whether a delayed flush must write the whole group when the store defers eviction writes.
+    /// The group may still need to fan out, or its fan-out may be awaiting commit, blocking all
+    /// single-bucket writes. Both cases require a whole-group flush. Read under the flush lock so
+    /// the result stays valid.
+    fn needs_whole_group_flush(&self) -> bool {
+        crate::local::fan_out::can_fan_out(self.bucket_count.load(atomic::Ordering::Relaxed))
+            || self.fan_out_uncommitted()
+    }
+
+    /// Writes out the group's flagged buckets after `delay`, unless a [`BackgroundFlushHold`]
+    /// holds them back then. Once the delay is up, a sweep with something to write waits for room
+    /// under [`ImmutableStoreSettings::max_parallel_background_flushes`]. Before writing each
+    /// bucket, rolls forward a fan-out commit the group left pending and commits a level marker
+    /// the group has yet to write.
+    ///
+    /// On a store that defers its eviction writes, a group with changes is written in full when it
+    /// may still need to fan out or its fan-out awaits commit. Writing the whole group can change
+    /// its layout on disk.
     ///
     /// **Claimed before anything is written, with a guard of its own, and only as far as the
     /// work needs**: to write for changes, to read for access stamps alone. This wakes long
@@ -1620,10 +1692,36 @@ impl ImmutableStoreGroup {
     /// whether or not a span covers it, and its drop releases the flock once the pass has left
     /// nothing flagged.
     #[lore_macro::test_pub]
-    async fn flush_delayed(weak_ref: Weak<LocalImmutableStore>, group_index: usize, delay: u64) {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+    async fn flush_delayed(
+        weak_ref: Weak<LocalImmutableStore>,
+        group_index: usize,
+        delay: Duration,
+    ) {
+        // Even a zero sleep waits for the timer's next millisecond tick.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         #[cfg(feature = "test-util")]
         let _task = crate::test_util::store_task(crate::test_util::StoreTask::DelayedFlush);
+        let Some(store) = weak_ref.upgrade().filter(|store| store.path.is_some()) else {
+            return;
+        };
+        // A sweep that is to write nothing takes no turn under the cap, and isn't counted as a
+        // flush. Changes made after this look are still written by the sweep, without a turn.
+        let flushes = (!store.background_flush_held()
+            && !matches!(
+                store.group[group_index].pending_flush(),
+                PendingFlush::Nothing
+            ))
+        .then(|| store.background_flushes.clone());
+        // Waits without a strong reference, so that a store dropped meanwhile isn't kept alive by
+        // the flushes queued behind the cap. The group's `scheduled` flag stays set while this
+        // waits, so a change made meanwhile is written by this sweep rather than queueing another.
+        drop(store);
+        let _flush = match &flushes {
+            Some(flushes) => Some(flushes.begin(group_index).await),
+            None => None,
+        };
         if let Some(store) = weak_ref.upgrade()
             && let Some(path) = store.path.as_ref()
         {
@@ -1631,6 +1729,9 @@ impl ImmutableStoreGroup {
             // Cleared before a single flag is read: a bucket flagged from here on schedules
             // the next sweep, and one flagged before this is seen by this one.
             group.scheduled.store(false, atomic::Ordering::Relaxed);
+            if store.background_flush_held() {
+                return;
+            }
             // Looked at before claiming, because a sweep that finds nothing — the usual
             // case once a command's own flush has run — must not claim to write: that
             // advances the epoch and tells every other process its state is worthless.
@@ -1650,6 +1751,34 @@ impl ImmutableStoreGroup {
                 return;
             };
             let _claim = claim;
+
+            // A store that defers eviction writes leaves all of them to this flush. Fanning out
+            // requires a claim to write; access stamps alone use the single-bucket writes below,
+            // which never fan out the group. The check runs first without the flush lock to keep
+            // the lock off the common path, then again under it. If a commit fails between the
+            // two checks, its buckets wait for the next eviction pass.
+            if intent == Intent::Write
+                && store.defers_eviction_flush()
+                && group.needs_whole_group_flush()
+            {
+                let flush_guard =
+                    crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
+                if group.needs_whole_group_flush() {
+                    let _in_flight = crate::local::fan_out::write_share(&group.writes);
+                    if let Err(err) = flush_locked_group(
+                        group.clone(),
+                        group_index,
+                        path.clone(),
+                        FlushOptions::default(),
+                    )
+                    .await
+                    {
+                        lore_base::lore_warn!("Failed to flush group {group_index}: {err}");
+                    }
+                    return;
+                }
+                drop(flush_guard);
+            }
 
             for bucket_index in 0..group.bucket.len() {
                 // Atomic pre-check avoids acquiring the bucket RwLock for clean buckets.
@@ -1712,7 +1841,7 @@ impl ImmutableStoreGroup {
                     path,
                     group_index,
                     bucket_index,
-                    false, /* Don't wait and sync all data to storage media */
+                    FlushOptions::default(),
                 )
                 .await;
             }
@@ -2233,6 +2362,7 @@ impl LocalImmutableStore {
             refuse_fragment_writes: parking_lot::Mutex::new(
                 LocalImmutableStoreFailureGenerator::hashes_from_env("LORE_REFUSE_FRAGMENT_WRITES"),
             ),
+            throttle_copies: std::env::var("LORE_THROTTLE_COPIES").is_ok_and(|value| value == "1"),
         };
 
         // Target 70% percentage of max size by default if the given setting is invalid
@@ -2292,6 +2422,10 @@ impl LocalImmutableStore {
             _ => ImmutableStoreInfo::default(),
         };
         let group = Self::build_groups(immutable_path.as_deref(), &settings, &gc_counters, survey);
+        let background_flushes = crate::local::background_flush::BackgroundFlushes::new(
+            settings.max_parallel_background_flushes,
+            &crate::local::background_flush::IMMUTABLE,
+        );
         let store = LocalImmutableStore {
             info: RwLock::new(info),
             path: immutable_path.clone(),
@@ -2301,9 +2435,11 @@ impl LocalImmutableStore {
             eviction: Semaphore::new(1),
             compaction: Semaphore::new(1),
             stop_requests: AtomicUsize::new(0),
+            background_flush_holds: AtomicUsize::new(0),
             compaction_reclaimed: AtomicU64::new(0),
             deserialize_all: Semaphore::new(1),
             deserialized_all: AtomicBool::new(false),
+            background_flushes,
             instruments: StoreInstruments::default(),
             gc_counters,
             #[cfg(feature = "failure_generator")]
@@ -2579,7 +2715,7 @@ impl LocalImmutableStore {
                         path.as_ref(),
                         group_index,
                         bucket_index,
-                        true, /* Wait and sync all data to storage media */
+                        FlushOptions::SYNC_DATA,
                     )
                     .await;
                 });
@@ -2978,6 +3114,31 @@ impl LocalImmutableStore {
         Ok(())
     }
 
+    /// Whether a put of `fragment` at `address` in `partition`, carrying a payload where
+    /// `has_payload`, finds the store as it would leave it: the association's entry, not a
+    /// tombstone, of the same content, holding the payload where the put carries one, and durable
+    /// where the put says so. Such a put, as a read's write of a fragment the store already holds,
+    /// changes nothing, so it is decided under the read claim the caller holds: it advances no
+    /// epoch, and another process sharing the store does not reload for it. Anything else, a
+    /// failed lookup included, answers `false`, and the put goes on to its write.
+    async fn puts_nothing(
+        &self,
+        partition: Partition,
+        address: Address,
+        fragment: &Fragment,
+        has_payload: bool,
+    ) -> bool {
+        let Ok(find) = self.find(partition, address, Lookup::Read).await else {
+            return false;
+        };
+        let durable = FragmentFlags::PayloadStoredDurable.bits();
+        find.matching == StoreMatch::MatchFull
+            && find.data.flags & FragmentFlags::PayloadObliterated == 0
+            && find.data.size_content == fragment.size_content
+            && (find.data.pack_file != 0 || !has_payload)
+            && (find.data.flags & durable != 0 || fragment.flags & durable == 0)
+    }
+
     /// Write `payload` to the group's packstore outside any bucket lock, then insert the entry for
     /// `address` pointing at it, see [`Self::store_entry`]. The group's payload gate is held from
     /// before the write until the entry is in the bucket, see
@@ -3021,7 +3182,9 @@ impl LocalImmutableStore {
     /// payload, which the best match for its hash does not hold or `force` replaces, takes the one
     /// `payload` was written to, and is reported as [`StoreOutcome::NeedsPayload`] while it is
     /// unwritten. A written payload the entry does not take stays unreferenced. A store without a
-    /// payload over the tombstone of its association is refused with `PayloadNotFound`.
+    /// payload over the tombstone of its association is refused with `PayloadNotFound`. A payload
+    /// the entry takes is assigned to every other entry of its hash but a tombstone. An entry
+    /// without its payload that a payload fills in keeps its `PayloadStoredDurable`.
     async fn store_entry(
         &self,
         partition: &Partition,
@@ -3118,6 +3281,13 @@ impl LocalImmutableStore {
                         changed_flags: (current_flags != data.flags).then_some(current_flags),
                     });
                 }
+                // An entry without its payload, such as the header-only entry a read leaves for
+                // content the remote holds, stays durable as a payload fills it in. A put that
+                // found no entry has no durable flag of it to carry: the entry may have landed
+                // while the put wrote its payload.
+                if data.pack_file == 0 && data.flags & FragmentFlags::PayloadObliterated == 0 {
+                    fragment_flags |= data.flags & FragmentFlags::PayloadStoredDurable;
+                }
             }
 
             // Deduplicate payload if it already exist and not forced overwrite
@@ -3161,9 +3331,10 @@ impl LocalImmutableStore {
             last_access,
         };
 
-        if match_made == StoreMatch::MatchFull {
+        let stored_slot = if match_made == StoreMatch::MatchFull {
             let entry_index = bucket.sorted_index[match_slot] as usize;
             bucket.entry[entry_index].data = data;
+            match_slot
         } else {
             // inject new entry
             let count = bucket.entry.len();
@@ -3177,7 +3348,8 @@ impl LocalImmutableStore {
                 partition: *partition,
                 data,
             });
-        }
+            insert_slot
+        };
 
         // Ensure all other instances of this hash has the same payload associated - if storing
         // a payload for an already existing hash that had no payload we should upgrade those.
@@ -3201,7 +3373,7 @@ impl LocalImmutableStore {
                 true
             };
 
-            let mut loop_slot = insert_slot;
+            let mut loop_slot = stored_slot;
             while loop_slot > 0 {
                 loop_slot -= 1;
                 if !update_slot(loop_slot) {
@@ -3209,7 +3381,7 @@ impl LocalImmutableStore {
                 }
             }
 
-            loop_slot = insert_slot;
+            loop_slot = stored_slot;
             while loop_slot < last_slot {
                 loop_slot += 1;
                 if !update_slot(loop_slot) {
@@ -3512,7 +3684,7 @@ impl LocalImmutableStore {
             );
             group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
             if group.fan_out_uncommitted() {
-                return flush_locked_group(group, group_index, path, true)
+                return flush_locked_group(group, group_index, path, FlushOptions::SYNC_DATA)
                     .await
                     .forward::<StoreError>("committing the group of an obliterated entry");
             }
@@ -3535,7 +3707,7 @@ impl LocalImmutableStore {
                 path.as_ref(),
                 group_index,
                 bucket_index,
-                true,
+                FlushOptions::SYNC_DATA,
             )
             .await
             .forward::<StoreError>("writing the bucket of an obliterated entry")
@@ -3577,6 +3749,20 @@ impl LocalImmutableStore {
         {
             return;
         }
+        self.schedule_flush(
+            group_index,
+            Duration::from_secs(self.settings.flush_delay_seconds),
+        )
+        .await;
+    }
+
+    /// Starts the group's delayed flush after `delay` unless a flush is already due or a
+    /// [`BackgroundFlushHold`] holds it back. The bucket's flag must be set before this call. See
+    /// [`ImmutableStoreGroup::scheduled`].
+    async fn schedule_flush(self: &Arc<Self>, group_index: usize, delay: Duration) {
+        if self.background_flush_held() {
+            return;
+        }
         let group = &self.group[group_index];
         if group.scheduled.swap(true, atomic::Ordering::Relaxed) {
             return;
@@ -3585,12 +3771,64 @@ impl LocalImmutableStore {
         let _ = flush.try_join_next();
         lore_base::lore_spawn!(
             flush,
-            ImmutableStoreGroup::flush_delayed(
-                Arc::downgrade(self),
-                group_index,
-                self.settings.flush_delay_seconds,
-            )
+            ImmutableStoreGroup::flush_delayed(Arc::downgrade(self), group_index, delay)
         );
+    }
+
+    /// The delay between an eviction pass and the group's flush of the buckets it evicted from.
+    /// Delays increase by an equal step per group up to `flush_delay`. When a pass evicts from
+    /// every group, this spreads out the bucket writes queued on the I/O pool, one group at a
+    /// time.
+    #[lore_macro::test_pub]
+    fn eviction_flush_delay(flush_delay: Duration, group_index: usize) -> Duration {
+        flush_delay / GROUP_COUNT as u32 * (group_index as u32 + 1)
+    }
+
+    /// Starts delayed flushes for groups with pending writes, spreading them across one flush
+    /// delay. Changes always require a write; access stamps require one only after a pass that
+    /// `evicted`.
+    ///
+    /// Run at every eviction pass, even if it evicted nothing, to retry groups left flagged by a
+    /// failed delayed flush. Scheduling takes no claim. Each delayed flush claims the store for
+    /// itself and releases the flock once nothing is flagged. Until then, unwritten buckets hold
+    /// the flock.
+    async fn schedule_eviction_flushes(self: &Arc<Self>, evicted: bool) {
+        let flush_delay = Duration::from_secs(self.settings.flush_delay_seconds);
+        for (group_index, group) in self.group.iter().enumerate() {
+            if group.scheduled.load(atomic::Ordering::Relaxed) {
+                continue;
+            }
+            let worth_writing = match group.pending_flush() {
+                PendingFlush::Changes => true,
+                // A fan-out awaiting commit blocks single-bucket writes. Access stamps use only
+                // single-bucket writes, so they must wait for a change that triggers a whole-group
+                // write.
+                PendingFlush::Stamps => evicted && !group.fan_out_uncommitted(),
+                PendingFlush::Nothing => false,
+            };
+            if worth_writing {
+                self.schedule_flush(
+                    group_index,
+                    Self::eviction_flush_delay(flush_delay, group_index),
+                )
+                .await;
+            }
+        }
+    }
+
+    fn defers_eviction_flush(&self) -> bool {
+        self.settings.defer_eviction_flush && self.settings.flush_background && self.path.is_some()
+    }
+
+    /// Whether a [`BackgroundFlushHold`] holds back this store's background index writes. Called
+    /// after the caller's flags are set. A count seen above zero is read again after a fence that
+    /// pairs with the one in [`BackgroundFlushHold`]'s drop, so either this read sees the last
+    /// hold gone or the drop's scan sees the flags.
+    fn background_flush_held(&self) -> bool {
+        self.background_flush_holds.load(atomic::Ordering::Relaxed) > 0 && {
+            atomic::fence(atomic::Ordering::SeqCst);
+            self.background_flush_holds.load(atomic::Ordering::Relaxed) > 0
+        }
     }
 
     pub async fn load(
@@ -3757,7 +3995,10 @@ impl LocalImmutableStore {
                         path.as_ref(),
                         group_index,
                         bucket_index,
-                        sync_data,
+                        FlushOptions {
+                            sync_data,
+                            ..FlushOptions::default()
+                        },
                     )
                     .await;
                 });
@@ -3932,10 +4173,10 @@ impl LocalImmutableStore {
     /// `max_capacity`, and returns how many, with the write claim the pass took at its first
     /// eviction, if it took one.
     ///
-    /// The claim is handed back rather than dropped, for the caller to hold until it has
-    /// written what the pass evicted. Without it, that flush runs on whatever span another use
-    /// of the store holds at the time, and that span can end, and its flock go, while the
-    /// flush still runs.
+    /// The caller receives the claim and holds it while writing the buckets the pass evicted
+    /// from, or until it delegates those writes to flushes that acquire their own claims. Without
+    /// this claim, the caller's write uses a span held by another operation on the store. That
+    /// span can end and release its flock while the write is still running.
     pub async fn evict_oldest(
         &self,
         max_capacity: usize,
@@ -4775,7 +5016,7 @@ impl LocalImmutableStore {
                 path.as_ref(),
                 group_index,
                 bucket_index,
-                true,
+                FlushOptions::SYNC_DATA,
             )
             .await
             .forward_with::<StoreError, _>(|| {
@@ -5005,7 +5246,7 @@ impl LocalImmutableStore {
     async fn flush_all(
         self: Arc<Self>,
         path: Option<Arc<PathBuf>>,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalImmutableStoreError> {
         let Some(path) = path else {
             return Ok(());
@@ -5039,7 +5280,7 @@ impl LocalImmutableStore {
                     crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
                 let _in_flight = crate::local::fan_out::write_share(&group.writes);
 
-                flush_locked_group(group, group_index, path, sync_data).await
+                flush_locked_group(group, group_index, path, options).await
             };
             lore_base::lore_spawn!(
                 tasks,
@@ -5151,6 +5392,10 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         true
     }
 
+    fn gc_counters(&self) -> Option<Arc<crate::maintenance::GcCounters>> {
+        Some(self.gc_counters.clone())
+    }
+
     fn isolates_partitions(&self) -> bool {
         self.settings.isolate_partitions
     }
@@ -5193,6 +5438,15 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 
     fn try_join_claim(&self) -> Option<StoreGuard> {
         self.lock.as_ref()?.try_join(Intent::Read)
+    }
+
+    fn hold_background_flush(self: Arc<Self>) -> Option<BackgroundFlushHold> {
+        self.path.as_ref()?;
+        self.background_flush_holds
+            .fetch_add(1, atomic::Ordering::Relaxed);
+        Some(BackgroundFlushHold {
+            store: Arc::downgrade(&self),
+        })
     }
 
     fn store_lock(&self) -> Option<Arc<StoreLock>> {
@@ -5446,7 +5700,6 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         payload: Option<Bytes>,
         force: bool,
     ) -> Result<(), StoreError> {
-        let _hold = self.hold(Intent::Write).await?;
         sanitise_fragment_behavior_flags(&mut fragment);
 
         let payload_len = payload.as_ref().map(Bytes::len);
@@ -5489,6 +5742,29 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
                 address.hash
             )));
         }
+        // The read claim the check takes is kept until the write claim joins it: released in
+        // between, the write claim would be the first after a release, which reloads a store that
+        // does not reuse its state across holds. It goes once the write claim holds the store, so
+        // the write's states do not carry it.
+        let read = if !force
+            && self
+                .lock
+                .as_ref()
+                .is_some_and(|lock| !lock.covers(Intent::Write))
+        {
+            let read = self.hold(Intent::Read).await?;
+            if self
+                .puts_nothing(partition, address, &fragment, payload.is_some())
+                .await
+            {
+                return Ok(());
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let _hold = self.hold(Intent::Write).await?;
+        drop(read);
         if force && payload.is_some() {
             lore_base::lore_debug!("Force overwrite fragment in local store");
             return self
@@ -5647,7 +5923,11 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 
                 if let Some(payload) = references {
                     let payload = payload.to_aligned::<FragmentReference>();
-                    for reference in payload.as_type_slice::<FragmentReference>().iter() {
+                    for reference in payload
+                        .as_type_slice::<FragmentReference>()
+                        .iter()
+                        .filter(|reference| !reference.is_hole())
+                    {
                         self.clone()
                             .obliterate(
                                 partition,
@@ -5699,17 +5979,30 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
                 Ok(count)
             }
         );
-        // **What a pass evicts, the pass writes, under its own claim.** Eviction empties
-        // buckets in memory and nothing else is scheduled to write them, so left dirty they
-        // would keep the flock for as long as this process kept the store — for a timer
-        // running in the background of a process that has finished with the store,
-        // indefinitely. The write runs on the claim the eviction took rather than through
-        // `flush`, whose claim a span of whatever use of the store is under way would cover,
-        // and that span can end while the write runs.
-        if let Ok(count) = &evicted.result
-            && *count > 0
-        {
-            let _ = self.clone().flush_all(self.path.clone(), sync_data).await;
+        // **A pass on a store whose background writes a hold holds back leaves its changes to the
+        // flush that ends the hold. A pass that defers eviction writes schedules a delayed flush
+        // for every changed bucket, including buckets that an earlier delayed flush failed to
+        // write. Any other pass writes its eviction changes before it ends. Every write holds a
+        // claim until it finishes, independent of other uses of the store.** A changed bucket
+        // holds the flock until it is written. Eviction runs on a background timer. Without a
+        // scheduled write, a changed bucket could hold the flock indefinitely if the process keeps
+        // the store but no longer uses it, which is why the last hold to go schedules one.
+        let evicted_any = evicted.result.as_ref().is_ok_and(|count| *count > 0);
+        // Deferral is safe only when nothing waits on the write. Delayed flushes do not perform the
+        // sync a caller may request. A pass ending after a stop request writes its own evictions so
+        // delayed flushes do not claim the store after background work is asked to stop.
+        let held = self.background_flush_held();
+        if !held && self.defers_eviction_flush() && !sync_data && !self.gc_stop_requested() {
+            self.schedule_eviction_flushes(evicted_any).await;
+        } else if !held && evicted_any {
+            // The write uses the eviction's claim because it lasts until the write finishes. It
+            // can't rely on the span of another use of the store: that span may end while the write
+            // is still running.
+            let options = FlushOptions {
+                sync_data,
+                ..FlushOptions::default()
+            };
+            let _ = self.clone().flush_all(self.path.clone(), options).await;
         }
         drop(writing);
         evicted.into()
@@ -5965,7 +6258,11 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             if heal {
                 drop(evict_permit);
                 drop(compact_permit);
-                let _ = crate::immutable_store::ImmutableStore::flush(self.clone(), false).await;
+                let _ = crate::immutable_store::ImmutableStore::flush(
+                    self.clone(),
+                    FlushOptions::default(),
+                )
+                .await;
 
                 lore_base::lore_debug!("Store healing complete");
             }
@@ -5975,7 +6272,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         Ok(())
     }
 
-    async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -6015,7 +6312,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         let hold = self.hold(intent).await?;
         let flushed = self
             .clone()
-            .flush_all(Some(path), sync_data)
+            .flush_all(Some(path), options)
             .await
             .forward("Failed to flush store to disk");
         // The claim this flush took, if it took one, goes here, and releases the flock if
@@ -6027,6 +6324,37 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 
     fn max_query_batch(&self) -> Option<usize> {
         None
+    }
+
+    /// Checks the copy of `address` in `partition` on disk and drops it where it is corrupt, so
+    /// the next read misses it here. A copy this store does not hold, holds sound, or keeps only in
+    /// memory needs no heal.
+    async fn heal(
+        self: Arc<Self>,
+        partition: Partition,
+        address: Address,
+    ) -> Result<lore_base::types::HealResult, StoreError> {
+        use lore_base::types::HealResult;
+        if self.path.is_none() {
+            return Ok(HealResult::NotAttempted);
+        }
+        let match_requested = if address.context.is_zero() {
+            StoreMatch::MatchPartition
+        } else {
+            StoreMatch::MatchFull
+        };
+        match self
+            .verify_fragment(address, partition, match_requested, true)
+            .await
+        {
+            Ok(result) => Ok(match (result.verification_result, result.healed) {
+                (Ok(()), _) => HealResult::NotAttempted,
+                (Err(_), true) => HealResult::Healed,
+                (Err(_), false) => HealResult::Failed,
+            }),
+            Err(StoreError::AddressNotFound(_)) => Ok(HealResult::NotAttempted),
+            Err(err) => Err(err),
+        }
     }
 
     async fn fragment_count(self: Arc<Self>) -> Option<usize> {
@@ -6051,6 +6379,10 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         behavior: CopyBehavior,
     ) -> Result<(), StoreError> {
         let _hold = self.hold(Intent::Write).await?;
+        #[cfg(feature = "failure_generator")]
+        if self.failure_generator.throttle_copies {
+            return Err(StoreError::from(SlowDown));
+        }
         // Hash is preserved across the copy; the destination address only differs in context.
         // Same hash → same bucket, so source and destination always live in one bucket — including
         // the same-partition different-context case used for in-partition payload dedup, and the
@@ -6426,7 +6758,11 @@ impl LocalImmutableStore {
             self.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
             drop(bucket);
 
-            let _ = crate::immutable_store::ImmutableStore::flush(self.clone(), false).await;
+            let _ = crate::immutable_store::ImmutableStore::flush(
+                self.clone(),
+                FlushOptions::default(),
+            )
+            .await;
             result.healed = true;
         }
 
@@ -6484,6 +6820,14 @@ static STORE_ATTRIBUTES: LazyLock<[KeyValue; 1]> =
 
 #[derive(Default)]
 struct ImmutableStoreInstrumentProvider {}
+
+/// How long loading an index bucket from disk takes, the read and the clearing of entries whose
+/// payloads are lost, recorded with the store's other operation latencies. The load runs inside
+/// the operation that needed the bucket, whose own latency includes it.
+static BUCKET_LOAD_LATENCY: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    ImmutableStoreInstrumentProvider::default()
+        .latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME)
+});
 
 impl InstrumentProvider for ImmutableStoreInstrumentProvider {
     fn namespace(&self) -> &'static str {
@@ -6575,14 +6919,20 @@ impl ImmutableStoreCreateOptions {
             compaction_delay: None,
         }
     }
+
+    /// Whether the options set GC limits, rather than leave a store's as they are.
+    pub fn collects(&self) -> bool {
+        self.max_capacity.is_some() || self.max_size.is_some()
+    }
 }
 
 pub(crate) async fn flush_locked_group(
     group: Arc<ImmutableStoreGroup>,
     group_index: usize,
     path: Arc<PathBuf>,
-    sync_data: bool,
+    options: FlushOptions,
 ) -> Result<(), LocalImmutableStoreError> {
+    let sync_data = options.sync_data;
     let mut first_err: Option<LocalImmutableStoreError> = None;
 
     crate::local::fan_out::roll_pending_commit_forward(
@@ -6675,7 +7025,7 @@ pub(crate) async fn flush_locked_group(
                     path.as_ref(),
                     group_index,
                     bucket_index,
-                    sync_data,
+                    options,
                 )
                 .await;
                 match res {
@@ -6809,7 +7159,7 @@ pub(crate) async fn flush_locked_group(
             }
         }
     } else if first_err.is_none() {
-        // Regular flush at unchanged level: per-file .tmp + atomic rename for flagged buckets only, access stamps included. No marker write — marker already reflects the current level.
+        // Regular flush at unchanged level, for flagged buckets only, access stamps included. No marker write — marker already reflects the current level.
         for bucket_index in 0..active_buckets {
             if !group.needs_flush(bucket_index) {
                 continue;
@@ -6824,7 +7174,7 @@ pub(crate) async fn flush_locked_group(
                 path.as_ref(),
                 group_index,
                 bucket_index,
-                sync_data,
+                options,
             )
             .await;
             if let Err(err) = res
@@ -6851,7 +7201,7 @@ async fn maybe_fan_out_immutable_group(
     group_index: usize,
 ) -> Result<(), LocalImmutableStoreError> {
     let n = group.bucket_count.load(atomic::Ordering::Relaxed);
-    if n >= crate::local::fan_out::FAN_OUT_LEVEL_MAX {
+    if !crate::local::fan_out::can_fan_out(n) {
         return Ok(());
     }
     let mut b_max = 0usize;

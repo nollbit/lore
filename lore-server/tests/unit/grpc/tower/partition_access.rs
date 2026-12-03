@@ -18,6 +18,7 @@ use http::Response;
 use lore_base::types::Context as LoreContext;
 use lore_revision::lore::RepositoryId;
 use lore_server::auth::jwt::AuthorizationToken;
+use lore_server::auth::jwt::TokenVerification;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::Grants;
 use lore_server::authnz::repository_authorizer::PartitionGrants;
@@ -430,6 +431,16 @@ async fn each_method_admits_only_its_own_actions() {
         ("AdminLock", "migrate", true),
         ("AdminLock", "admin", false),
         ("Get", "write", false),
+        ("BranchProtect", "set-protected", true),
+        ("ScopeGet", "read", true),
+        ("ScopeGet", "write", false),
+        ("ScopeCreate", "write", true),
+        ("ScopeCreate", "read", false),
+        ("ScopeArchive", "write", true),
+        ("ScopeArchive", "admin", true),
+        ("ScopeArchive", "read", false),
+        ("RepositoryRename", "owner", true),
+        ("RepositoryRename", "write", false),
     ] {
         let authorizer = EnumeratingAuthorizer::new(Grants::Actions([held.to_string()].into()));
         let (mut service, inner) =
@@ -510,9 +521,10 @@ async fn an_enumerated_denial_never_reaches_the_service() {
 /// own short bound.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A failing enumeration denies, flattened like every other denial.
+/// A failing enumeration is not a denial: the request answers with the
+/// authorizer's status, so the client sees a server fault.
 #[tokio::test]
-async fn a_failing_enumeration_denies() {
+async fn a_failing_enumeration_answers_its_status() {
     struct FailingAuthorizer;
 
     #[async_trait]
@@ -531,7 +543,7 @@ async fn a_failing_enumeration_denies() {
             _token: Option<&VerifiedToken<'_>>,
             _repository_id: RepositoryId,
         ) -> Result<Option<Grants>, Status> {
-            Err(Status::internal("auth service unreachable"))
+            Err(Status::unavailable("auth service unreachable"))
         }
     }
 
@@ -544,7 +556,7 @@ async fn a_failing_enumeration_denies() {
         .await
         .unwrap();
 
-    assert_eq!(status_of(&response).code(), Code::PermissionDenied);
+    assert_eq!(status_of(&response).code(), Code::Unavailable);
     assert!(inner.0.lock().unwrap().is_empty());
 }
 
@@ -586,7 +598,7 @@ async fn a_stalled_authorizer_times_out_with_the_authorization_status() {
         .unwrap();
 
     let status = status_of(&response);
-    assert_eq!(status.code(), Code::Cancelled);
+    assert_eq!(status.code(), Code::DeadlineExceeded);
     assert_eq!(status.message(), "Authorization timeout exceeded");
     assert!(inner.0.lock().unwrap().is_empty());
 }
@@ -719,11 +731,12 @@ mod behind_the_interceptor {
     #[tokio::test]
     async fn the_authorizer_sees_the_claims_the_interceptor_verified() {
         let authorizer = RecordingAuthorizer::new(false);
-        let interceptor = JWTInterceptor::new(Some(&JwtVerifier {
+        let interceptor = JWTInterceptor::new(TokenVerification::Verify(JwtVerifier {
             jwk_service: Arc::new(CachedJWKService),
             jwt_issuer: None,
             jwt_audience: Some(vec!["Lore".to_string()]),
             jwt_typ: None,
+            exchange_issuer: None,
         }));
         let inner = Inner::default();
         let mut stack = InterceptedService::new(

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
+use lore_storage::ContentSource;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 use serde::Serialize;
@@ -30,6 +31,8 @@ use crate::lore::VecBytes;
 use crate::lore_debug;
 use crate::lore_trace;
 use crate::lore_warn;
+use crate::node::Node;
+use crate::repository::LocalReads;
 use crate::repository::RepositoryContext;
 use crate::store::ImmutableStore;
 use crate::store::StoreError;
@@ -60,7 +63,9 @@ use lore_storage::read::Flown;
 
 /// Event data reporting a single fragment written or deduplicated.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFragmentWriteEventData {
     /// The fragment that was written
@@ -117,10 +122,34 @@ pub fn counted_write_context() -> lore_storage::WriteContext {
     lore_storage::WriteContext::counted(ambient_fragment_stats())
 }
 
+/// Sends the statistics event `event` builds from what this call's fragment writes
+/// cost since `baseline`. Outside an execution context nothing is sent.
+///
+/// Call it once the operation has drained its writes; the counters settle only then.
+pub fn send_fragment_stats(
+    baseline: &lore_storage::FragmentWriteCounts,
+    event: impl FnOnce(lore_storage::FragmentWriteCounts) -> crate::event::LoreEvent,
+) {
+    if let Some(context) = crate::runtime::try_execution_context() {
+        event(context.fragment_stats().snapshot().since(baseline)).send();
+    }
+}
+
 /// Construct [`WriteOptions`] from a repository context. Writes reach the remote only where the
 /// context uploads and the call is not a dry run.
+///
+/// A repository that caches content locally ([`RepositoryContext::disable_cache`] unset, as every
+/// SWFS instance's is) keeps the payloads it writes as it keeps those it reads, even one the write
+/// makes durable on the remote. Without it the store keeps the entry and drops the payload, which a
+/// plain instance can afford, as its working tree holds the file, and an SWFS instance cannot: it
+/// serves the file from the store, and fetches it from the remote only once the store has evicted
+/// it. Kept with [`WriteOptions::with_keep_local`] rather than `local_cache_priority`, which the
+/// fragment records and every store fetching it then honours.
 pub fn write_options_from_repository(repository: Arc<RepositoryContext>) -> WriteOptions {
-    let flags = WriteOptions::default();
+    let mut flags = WriteOptions::default();
+    if !repository.disable_cache() {
+        flags = flags.with_keep_local();
+    }
     let dry_run =
         crate::runtime::try_execution_context().is_some_and(|context| context.globals().dry_run());
     if !repository.disable_upload() && !dry_run {
@@ -130,18 +159,25 @@ pub fn write_options_from_repository(repository: Arc<RepositoryContext>) -> Writ
     }
 }
 
-/// Construct [`ReadOptions`] from a repository context and the command's globals.
+/// Construct [`ReadOptions`] from a repository context and the command's globals. The remote is
+/// trusted as the context says where it says ([`RepositoryContext::with_remote_trust`]), and as
+/// the globals say otherwise.
 pub fn read_options_from_repository(repository: &RepositoryContext) -> ReadOptions {
-    let (sync_data, trust_remote) =
+    let (sync_data, globals_trust_remote) =
         crate::runtime::try_execution_context().map_or((false, false), |context| {
             let globals = context.globals();
             (globals.sync_data(), globals.trust_remote())
         });
+    let local_reads = repository.local_reads;
     ReadOptions {
+        local: local_reads != LocalReads::Skip,
         cache: !repository.disable_cache(),
+        no_local_write: local_reads == LocalReads::Skip,
+        strict_local: local_reads == LocalReads::Strict,
         direct_write: repository.direct_file_write(),
+        write_in_place: repository.write_in_place(),
         sync_data,
-        trust_remote,
+        trust_remote: repository.remote_trust.unwrap_or(globals_trust_remote),
         ..Default::default()
     }
 }
@@ -199,16 +235,18 @@ pub(crate) fn resolve_session(repository: &Arc<RepositoryContext>) -> Option<Arc
 ///
 /// Going through [`RepositoryContext::session_pool`] rather than the connection is
 /// the point: the context holds the pool it resolved, so a command's operations take it
-/// without a lookup on the connection, and the context decides whether the connection pins
-/// it as well.
+/// without a lookup on the connection. A context with an endpoint takes the endpoint's pool,
+/// which the connection does not pin; one without decides whether the connection pins it.
+///
+/// Returns the pool's future mapped, without a future of its own.
 #[lore_macro::test_pub]
-async fn pooled_session(
-    repository: &Arc<RepositoryContext>,
-    correlation_id: &str,
-) -> Result<Arc<StorageSession>, ProtocolError> {
-    Ok(Arc::new(StorageSession::pooled(
-        repository.session_pool(correlation_id).await?,
-    )))
+pub(crate) fn pooled_session<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    correlation_id: &'a str,
+) -> impl Future<Output = Result<Arc<StorageSession>, ProtocolError>> + 'a {
+    futures::FutureExt::map(repository.session_pool(correlation_id), |pool| {
+        pool.map(|pool| Arc::new(StorageSession::pooled(pool)))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -257,15 +295,16 @@ pub async fn store_raw_remote_retry(
     loop {
         match remote_storage.put(address, fragment, payload.clone()).await {
             Ok(_) => return Ok(()),
-            Err(ProtocolError::SlowDown(_)) => {
+            Err(error @ ProtocolError::SlowDown(_)) => {
                 if !retry.wait().await {
-                    return Err(ImmutableError::internal(
-                        "Failed to store fragments, remote error",
-                    ));
+                    return Err(error).forward::<ImmutableError>("storing fragment to remote");
                 }
             }
             Err(ProtocolError::Disconnected(_)) => {
                 return Err(Disconnected.into());
+            }
+            Err(err) if is_refusal(&err) => {
+                return Err(err.forward("storing fragment to remote"));
             }
             Err(err) => {
                 return Err(ImmutableError::internal_with_context(
@@ -311,17 +350,45 @@ pub fn load_raw(
 // Read path -- delegates to lore-storage with session
 // ---------------------------------------------------------------------------
 
-/// Stream the given data range to `sender`, returning the number of bytes that will arrive.
+/// Load the root fragment of the content `address` names, and its expanded payload, as
+/// [`lore_storage::load_root`] loads it.
 ///
-/// `None` streams the whole content, so the count is `size_content` as it always was. A range
-/// is clamped to the content and only the fragments it touches are fetched.
-///
-/// Returns [`lore_storage::read_stream`]'s future mapped to the count, holding `repository` until it
-/// completes, without a future of its own.
+/// Returns that future with its error forwarded, holding `repository` until it completes, without
+/// a future of its own.
 #[inline]
-pub fn read_stream(
+pub fn load_root(
     repository: Arc<RepositoryContext>,
     address: Address,
+    options: ReadOptions,
+) -> impl Future<Output = Result<(Fragment, Bytes), ImmutableError>> {
+    let session = resolve_session(&repository);
+    lore_storage::load_root(
+        repository.immutable_store(),
+        repository.id,
+        address,
+        options,
+        session,
+    )
+    .map(move |loaded| {
+        drop(repository);
+        loaded.forward::<ImmutableError>("loading root fragment")
+    })
+}
+
+/// Stream the given data range to `sender`, from the root fragment `fragment` and expanded payload
+/// `buffer` that [`load_root`] loaded for `address`, returning the number of bytes that will arrive.
+///
+/// `None` streams the whole content. A range is clamped to the content and only the fragments it
+/// touches are fetched.
+///
+/// Returns [`lore_storage::stream_root`]'s future mapped to the count, holding `repository` until it
+/// completes, without a future of its own.
+#[inline]
+pub fn stream_root(
+    repository: Arc<RepositoryContext>,
+    address: Address,
+    fragment: Fragment,
+    buffer: Bytes,
     range: Option<Range<usize>>,
     options: ReadOptions,
     sender: Sender<Result<Bytes, lore_storage::StorageError>>,
@@ -329,14 +396,15 @@ pub fn read_stream(
     let store = repository.immutable_store();
     let partition = repository.id;
     let session = resolve_session(&repository);
-    lore_storage::read_stream(store, partition, address, range, options, sender, session).map(
-        move |streamed| {
-            drop(repository);
-            streamed
-                .map(|(_fragment, streamed)| streamed.end - streamed.start)
-                .forward::<ImmutableError>("reading immutable data")
-        },
+    lore_storage::stream_root(
+        store, partition, address, fragment, buffer, range, options, sender, session,
     )
+    .map(move |streamed| {
+        drop(repository);
+        streamed
+            .map(|streamed| streamed.end - streamed.start)
+            .forward::<ImmutableError>("streaming immutable data")
+    })
 }
 
 /// Read the given data range from a fragment which can be a large data set
@@ -360,6 +428,22 @@ pub fn read(
         read.map(|(_fragment, bytes)| bytes)
             .forward::<ImmutableError>("reading immutable data")
     })
+}
+
+/// The content of `node`, read from the store `repository` addresses it in.
+pub fn stored_content(repository: &Arc<RepositoryContext>, node: &Node) -> ContentSource<'static> {
+    // The zero hash every empty file carries addresses nothing in the store.
+    if node.size == 0 {
+        return ContentSource::memory(Bytes::new());
+    }
+    ContentSource::stored(
+        repository.immutable_store(),
+        repository.id,
+        node.address,
+        node.size,
+        read_options_from_repository(repository),
+        resolve_session(repository),
+    )
 }
 
 /// Read the given data range into `slice`.
@@ -621,6 +705,9 @@ pub fn write_from_file_with_tracker(
 /// Whether a file still holds content already stored is [`file_matches`], which measures against
 /// the fragmentation that content was stored under.
 ///
+/// Content a virtual filesystem serves from the store is stored under the address it names, so
+/// that address's hash answers without reading it.
+///
 /// Returns [`lore_storage::hash_file`]'s future with its error forwarded, without a future of its
 /// own.
 #[inline]
@@ -628,8 +715,49 @@ pub fn hash_file(
     repository: Arc<RepositoryContext>,
     source: &lore_storage::ContentSource<'_>,
 ) -> impl Future<Output = Result<Hash, ImmutableError>> {
-    lore_storage::hash_file(repository.immutable_store(), repository.id, source, None)
-        .map(|hashed| hashed.forward::<ImmutableError>("hashing file"))
+    match virtual_immutable(source) {
+        Some((address, _)) => futures::future::Either::Left(std::future::ready(Ok(address.hash))),
+        None => futures::future::Either::Right(
+            lore_storage::hash_file(repository.immutable_store(), repository.id, source, None)
+                .map(|hashed| hashed.forward::<ImmutableError>("hashing file")),
+        ),
+    }
+}
+
+/// The whole content `source` holds, which the caller budgets for holding resident.
+///
+/// `lore_storage` reads no virtual content, so content a virtual filesystem serves from the store
+/// is read from `repository`'s immutable store, and fetched from the remote where it is not local.
+pub async fn read_source(
+    repository: &Arc<RepositoryContext>,
+    source: &lore_storage::ContentSource<'_>,
+) -> Result<Bytes, ImmutableError> {
+    match virtual_immutable(source) {
+        Some((address, _)) => {
+            read(
+                repository.clone(),
+                address,
+                None,
+                read_options_from_repository(repository),
+            )
+            .await
+        }
+        None => source
+            .read_all()
+            .await
+            .forward::<ImmutableError>("reading file"),
+    }
+}
+
+/// The address and size of content a virtual filesystem serves from the immutable store, and
+/// `None` for any other source.
+pub fn virtual_immutable(source: &lore_storage::ContentSource<'_>) -> Option<(Address, u64)> {
+    match source {
+        lore_storage::ContentSource::Virtual(
+            lore_storage::content::VirtualContent::Immutable { address, size },
+        ) => Some((*address, *size)),
+        _ => None,
+    }
 }
 
 /// Whether `source` still holds the content `previous` addresses, fetching fragment metadata
@@ -716,14 +844,15 @@ pub(crate) type CacheGets = Option<Arc<tokio::sync::Semaphore>>;
 #[lore_macro::test_pub]
 enum Fetch {
     /// A payload fetched: its fragment, marked durable as the remote holds it, the payload as
-    /// fetched, for a fragment list the list it expands to, and whether it overwrites a corrupt
-    /// local copy.
+    /// fetched, for a fragment list the list it expands to, whether it overwrites a corrupt local
+    /// copy, and whether its flight stored it locally already, which leaves the cache no put.
     Fetched {
         address: Address,
         fragment: Fragment,
         payload: Bytes,
         list: Option<Bytes>,
         replace: bool,
+        stored: bool,
     },
     /// The fragment at this address turned local while the get waited for its permit, so nothing
     /// was fetched. With `cache_fragmented` the next round queries it again, which walks a list
@@ -746,7 +875,7 @@ enum LocalCopy {
 
 /// Whether `resolved` holds a payload locally. An entry without its payload, as eviction leaves
 /// one, holds nothing to serve or walk, so it counts as lacking.
-fn held_locally(resolved: &StoreMatchResult) -> bool {
+pub(crate) fn held_locally(resolved: &StoreMatchResult) -> bool {
     resolved.match_made != StoreMatch::MatchNone && resolved.stored_local
 }
 
@@ -765,12 +894,14 @@ async fn held_flags(
     Ok(if held { metadata.fragment.flags } else { 0 })
 }
 
-/// Pushes the address of every fragment `list` references, in `context`, onto `into`.
+/// Pushes the address of every fragment `list` references, in `context`, onto `into`. A hole
+/// references none.
 fn push_subfragments(list: Bytes, context: Context, into: &mut Vec<Address>) {
     let list = list.to_aligned::<FragmentReference>();
     into.extend(
         list.as_type_slice::<FragmentReference>()
             .iter()
+            .filter(|reference| !reference.is_hole())
             .map(|reference| Address {
                 context,
                 hash: reference.hash,
@@ -783,7 +914,9 @@ fn push_subfragments(list: Bytes, context: Context, into: &mut Vec<Address>) {
 /// same content in flight shares one get, checked on receipt and healed once as a read's fetch is,
 /// unless the command trusts the remote ([`read_options_from_repository`]), and never decompressed
 /// beyond what that check or a fragment list's walk needs. It joins with the local probe off, as
-/// the cache looked locally already.
+/// the cache looked locally already, and keeping nothing, as [`cache_through`] stores every fetch
+/// itself, but one its flight stored for a read in its store that followed it, unless it is to
+/// `replace` the local copy, which that store may not have overwritten.
 ///
 /// The fetch holds one of `permits`, taken before it joins, so a read following it never waits for
 /// one, and gives it back on joining as a follower, which makes no get of its own; a follower whose
@@ -802,6 +935,7 @@ fn fetch_to_cache(
     replace: bool,
 ) -> impl Future<Output = Fetch> {
     async move {
+        let mut stored = false;
         let fetched = {
             let mut permit = match &permits {
                 None => None,
@@ -827,19 +961,17 @@ fn fetch_to_cache(
                 repository.id,
                 address,
                 options,
+                None,
                 || lore_storage::read::fetch_remote(&remote_storage, address, options),
                 || drop(permit.take()),
             )
             .await
             {
                 Ok(Flown::Local(_)) => return Fetch::Local(address),
-                Ok(Flown::Fetched(fetched)) => {
-                    if fetched.raw.0.flags & FragmentFlags::PayloadFragmented == 0 {
-                        Ok((fetched.raw, None))
-                    } else {
-                        let raw = fetched.raw.clone();
-                        fetched.take(true).map(|(_, list)| (raw, Some(list)))
-                    }
+                Ok(Flown::Fetched(fetched)) => raw_and_list(fetched),
+                Ok(Flown::Stored(fetched)) => {
+                    stored = !replace;
+                    raw_and_list(fetched)
                 }
                 Err(error) => Err(error),
             }
@@ -851,9 +983,22 @@ fn fetch_to_cache(
                 payload,
                 list,
                 replace,
+                stored,
             },
             Err(error) => Fetch::Failed(Box::new(error.forward("fetching fragment to cache"))),
         }
+    }
+}
+
+/// The payload of `fetched` as stored, and for a fragment list the list it expands to.
+fn raw_and_list(
+    fetched: lore_storage::read::Loaded,
+) -> Result<((Fragment, Bytes), Option<Bytes>), lore_storage::error::StorageError> {
+    if fetched.raw.0.flags & FragmentFlags::PayloadFragmented == 0 {
+        Ok((fetched.raw, None))
+    } else {
+        let raw = fetched.raw.clone();
+        fetched.take(true).map(|(_, list)| (raw, Some(list)))
     }
 }
 
@@ -888,7 +1033,8 @@ async fn push_local_list_children(
 /// ([`fetch_to_cache`]). Once connected, every fragment that can be cached is, and the answer is
 /// the failure to connect, the first failure to query, fetch, check or store a fragment, or else
 /// how many fragments it fetched, by its own get or one it joined: a fragment found local after
-/// waiting for a cache get permit is not fetched.
+/// waiting for a cache get permit is not fetched. A context reading from the remote alone
+/// ([`RepositoryContext::reading_remote_only`]) cannot cache: its cache fails with `NotSupported`.
 pub async fn cache(
     repository: Arc<RepositoryContext>,
     address: Vec<Address>,
@@ -924,8 +1070,8 @@ impl Cached {
 }
 
 /// [`cache`], answering everything it fetched ([`Cached`]) rather than its first failure; only a
-/// failure to connect to the remote is an error, and a session that cannot be started fails each
-/// fetch.
+/// failure to connect to the remote, or a context reading from the remote alone, is an error, and
+/// a session that cannot be started fails each fetch.
 pub async fn cache_counted(
     repository: Arc<RepositoryContext>,
     address: Vec<Address>,
@@ -950,12 +1096,28 @@ pub async fn cache_counted(
     Ok(cached)
 }
 
+/// Whether `repository` can cache what its local store lacks: it reads the local store, and is not
+/// known to hold no remote. A `false` answer stands for the life of the context; a `true` one says
+/// nothing of whether a connect succeeds.
+#[lore_macro::test_pub]
+pub(crate) fn may_cache(repository: &RepositoryContext) -> bool {
+    repository.local_reads != LocalReads::Skip && !repository.is_offline()
+}
+
 /// The session `repository`'s cache fetches go through, its lazy one ([`resolve_session`]), which
 /// starts its server-side sessions again once a fetch invalidates them, and the connection's cache
 /// get permits they take ([`cache_through`]).
+///
+/// Every cache takes its session here, so this refuses a context reading from the remote alone
+/// ([`RepositoryContext::reading_remote_only`]) before anything is asked of the remote.
 pub(crate) async fn cache_session(
     repository: &Arc<RepositoryContext>,
 ) -> Result<(Arc<StorageSession>, CacheGets), ImmutableError> {
+    if repository.local_reads == LocalReads::Skip {
+        return Err(ImmutableError::from(NotSupported {
+            operation: "caching on a context that reads from the remote alone".to_owned(),
+        }));
+    }
     let remote_result: Result<_, ImmutableError> = repository
         .remote()
         .await
@@ -1085,16 +1247,17 @@ pub(crate) async fn cache_through(
              store_tasks: &mut JoinSet<Result<(), StoreError>>,
              additional_address: &mut Vec<Address>,
              failure: &mut Option<Box<ImmutableError>>| {
-                let (address, fragment, payload, list, replace) = match result {
+                let (address, fragment, payload, list, replace, stored) = match result {
                     Ok(Fetch::Fetched {
                         address,
                         fragment,
                         payload,
                         list,
                         replace,
+                        stored,
                     }) => {
                         total_bytes += payload.len() as u64;
-                        (address, fragment, payload, list, replace)
+                        (address, fragment, payload, list, replace, stored)
                     }
                     Ok(Fetch::Local(address)) => {
                         total_already_local += 1;
@@ -1120,6 +1283,9 @@ pub(crate) async fn cache_through(
 
                 if cache_fragmented && let Some(list) = list {
                     push_subfragments(list, address.context, additional_address);
+                }
+                if stored {
+                    return;
                 }
 
                 let repository = repository.clone();
@@ -1269,6 +1435,90 @@ fn keep_store_failure(
             });
         }
     }
+}
+
+/// `answer` to what the local store of `repository` resolves each of `addresses` to, in order,
+/// from one query of the store; [`held_locally`] tells whether it holds the payload. No addresses
+/// make no query. A failed query is the error, where [`is_stored_local`] reads one as lacking.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn resolved_locally<'a, T>(
+    repository: &'a RepositoryContext,
+    addresses: &'a [Address],
+    answer: impl FnOnce(&'a [Address], &[StoreMatchResult]) -> T + 'a,
+) -> impl Future<Output = Result<T, ImmutableError>> + 'a {
+    async move {
+        let mut resolved = vec![StoreMatchResult::default(); addresses.len()];
+        if !addresses.is_empty() {
+            repository
+                .immutable_store()
+                .query(repository.id, addresses, &mut resolved)
+                .await
+                .forward::<ImmutableError>("querying the local store for the payloads it holds")?;
+        }
+        Ok(answer(addresses, &resolved))
+    }
+}
+
+/// The first of `addresses` whose payload the local store of `repository` lacks
+/// ([`resolved_locally`]), and `None` where it holds every payload. An entry without its payload,
+/// as eviction leaves one, lacks it.
+pub fn first_not_held_locally<'a>(
+    repository: &'a RepositoryContext,
+    addresses: &'a [Address],
+) -> impl Future<Output = Result<Option<Address>, ImmutableError>> + 'a {
+    resolved_locally(repository, addresses, |addresses, resolved| {
+        addresses
+            .iter()
+            .zip(resolved)
+            .find(|(_, resolved)| !held_locally(resolved))
+            .map(|(address, _)| *address)
+    })
+}
+
+/// The addresses of `addresses` whose payloads the local store of `repository` lacks, in order
+/// ([`resolved_locally`]). An entry without its payload, as eviction leaves one, lacks it.
+pub(crate) fn not_held_locally<'a>(
+    repository: &'a RepositoryContext,
+    addresses: &'a [Address],
+) -> impl Future<Output = Result<Vec<Address>, ImmutableError>> + 'a {
+    resolved_locally(repository, addresses, |addresses, resolved| {
+        addresses
+            .iter()
+            .zip(resolved)
+            .filter(|(_, resolved)| !held_locally(resolved))
+            .map(|(address, _)| *address)
+            .collect()
+    })
+}
+
+/// The addresses of `addresses` the remote lacks, in order, from one existence query on
+/// `storage`. An answer whose status count differs from the addresses' fails as internal: its
+/// statuses can't be matched to the addresses.
+///
+/// Returns the query's future mapped to the addresses, without a future of its own.
+pub fn missing_remote<'a>(
+    storage: &'a StorageSession,
+    addresses: &'a [Address],
+) -> impl Future<Output = Result<Vec<Address>, ImmutableError>> + 'a {
+    storage.query(addresses).map(move |status| {
+        let status =
+            status.forward::<ImmutableError>("querying the remote for the addresses it holds")?;
+        if status.len() != addresses.len() {
+            return Err(ImmutableError::internal(format!(
+                "the remote answered {} statuses for {} addresses",
+                status.len(),
+                addresses.len()
+            )));
+        }
+        Ok(addresses
+            .iter()
+            .zip(status.iter())
+            .filter(|(_, lacking)| **lacking != 0)
+            .map(|(address, _)| *address)
+            .collect())
+    })
 }
 
 pub async fn is_stored_local(repository: Arc<RepositoryContext>, address: Address) -> bool {

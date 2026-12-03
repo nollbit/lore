@@ -4,6 +4,7 @@
 //! success and error responses it answers with (§5.1, §5.2).
 
 use lore_base::lore_warn;
+use lore_credential::now_ms;
 use serde::Deserialize;
 
 use super::FormResponse;
@@ -22,6 +23,12 @@ pub struct TokenResponse {
     pub token_type: String,
     pub expires_in: Option<u64>,
     pub refresh_token: Option<String>,
+    /// Seconds until the refresh token stops working. No RFC or discovery metadata names
+    /// the field: GitHub, Azure AD and Google send `refresh_token_expires_in`, Keycloak
+    /// `refresh_expires_in`. Two fields rather than a serde alias, which would refuse a
+    /// response carrying both.
+    pub refresh_token_expires_in: Option<u64>,
+    pub refresh_expires_in: Option<u64>,
     pub scope: Option<String>,
     pub id_token: Option<String>,
 }
@@ -156,8 +163,10 @@ pub fn authentication_token(response: TokenResponse) -> Result<AuthenticationTok
     let TokenResponse {
         access_token,
         token_type,
-        expires_in: _,
+        expires_in,
         refresh_token,
+        refresh_token_expires_in,
+        refresh_expires_in,
         scope,
         id_token,
     } = response;
@@ -191,9 +200,44 @@ pub fn authentication_token(response: TokenResponse) -> Result<AuthenticationTok
         user_id: access.id,
         user_name,
         expires_ms: access.expires,
+        lifetime_ms: lifetime_ms(expires_in),
         // Populated by the orchestration layer from the token's claims.
         acceptable_root_domains: Vec::new(),
+        refresh_expires_ms: refresh_token.as_ref().map_or(0, |_| {
+            refresh_deadline(refresh_token_expires_in.or(refresh_expires_in))
+        }),
         refresh_token,
         scope,
     })
+}
+
+/// Remaining lifetime in milliseconds for `expires_in` seconds, capped where TOML can still hold
+/// it, or `None` when absent or zero.
+pub(super) fn lifetime_ms(expires_in: Option<u64>) -> Option<u64> {
+    expires_in
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| seconds.saturating_mul(1000).min(i64::MAX as u64))
+}
+
+/// The deadline `expires_in` seconds from now, in milliseconds since the UNIX epoch, or 0 for
+/// none. A `0` is none too: Keycloak sends it for offline tokens. The deadline is capped where
+/// the token store's TOML can still hold it.
+fn refresh_deadline(expires_in: Option<u64>) -> u64 {
+    let Some(expires_in) = expires_in.filter(|&seconds| seconds > 0) else {
+        return 0;
+    };
+    now_ms()
+        .saturating_add(expires_in.saturating_mul(1000))
+        .min(i64::MAX as u64)
+}
+
+/// The `scope` parameter (RFC 6749 §3.3) joining the non-empty entries of `scopes`, or `None`
+/// when there are none.
+pub(crate) fn join_scopes<'a>(scopes: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let scope = scopes
+        .into_iter()
+        .filter(|scope| !scope.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!scope.is_empty()).then_some(scope)
 }

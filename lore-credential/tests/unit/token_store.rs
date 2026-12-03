@@ -7,8 +7,11 @@ use lore_credential::token_store::Refreshed;
 use lore_credential::token_store::RemoteIdentity;
 use lore_credential::token_store::RemovedRefreshToken;
 use lore_credential::token_store::TokenMap;
+use lore_credential::token_store::TokenStoreError;
+use lore_credential::token_store::load_refresh_expires;
 use lore_credential::token_store::load_user_token;
 use lore_credential::token_store::load_user_token_from_store;
+use lore_credential::token_store::logins_in_map;
 use lore_credential::token_store::refresh_user_token;
 use lore_credential::token_store::remove_all_tokens_for_auth_url;
 use lore_credential::token_store::remove_user_token_if;
@@ -89,6 +92,58 @@ fn an_older_client_reads_an_entry_with_a_scope() {
 
     let newer: IdentityToken = toml::from_str(&serialized).unwrap();
     assert_eq!(newer.scope(), Some("openid offline_access"));
+}
+
+/// An entry the new client writes with a refresh deadline, read by a client that predates the
+/// field, loses only that field.
+#[test]
+fn an_older_client_reads_an_entry_with_a_refresh_deadline() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct OlderIdentityToken {
+        user_id: String,
+        token: String,
+        #[serde(default)]
+        acceptable_root_domains: Vec<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    }
+    let token = IdentityToken::new(
+        "user-1",
+        "encrypted-auth",
+        vec!["example.com".into()],
+        Some("encrypted-refresh".into()),
+        Some("openid offline_access".into()),
+    )
+    .with_refresh_expires(1_900_000_000_000);
+    let serialized = toml::to_string_pretty(&token).unwrap();
+
+    let older: OlderIdentityToken = toml::from_str(&serialized).unwrap();
+    assert_eq!(older.refresh_token.as_deref(), Some("encrypted-refresh"));
+    assert_eq!(older.scope.as_deref(), Some("openid offline_access"));
+
+    let newer: IdentityToken = toml::from_str(&serialized).unwrap();
+    assert_eq!(newer.refresh_expires(), 1_900_000_000_000);
+}
+
+/// An entry without a refresh deadline is written as before, so a store with none is unchanged.
+#[test]
+fn an_entry_without_a_refresh_deadline_is_written_without_the_field() {
+    let token = IdentityToken::new(
+        "user-1",
+        "encrypted-auth",
+        Vec::new(),
+        Some("encrypted-refresh".into()),
+        None,
+    );
+
+    let serialized = toml::to_string_pretty(&token).unwrap();
+
+    assert!(!serialized.contains("refresh_expires"), "{serialized}");
+    let read: IdentityToken = toml::from_str(&serialized).unwrap();
+    assert_eq!(read.refresh_expires(), 0);
 }
 
 #[test]
@@ -362,28 +417,53 @@ fn jwt(subject: &str, exp: u64, serial: u32) -> String {
 const EXPIRED: u64 = 1_000_000_000;
 const VALID: u64 = 2_000_000_000;
 
-fn refused() -> std::io::Error {
-    std::io::Error::other("as scripted")
+fn refused() -> TokenStoreError {
+    TokenStoreError::internal("as scripted")
 }
 
-/// Stores `token` for alice at `endpoint`, with `refresh_token` and `scope`.
+const LOGIN_REFRESH_EXPIRES: u64 = 1_900_000_000_000;
+const GRANT_REFRESH_EXPIRES: u64 = 1_950_000_000_000;
+
+/// Stores `token` for alice at `endpoint`, with `refresh_token`, expiring at
+/// [`LOGIN_REFRESH_EXPIRES`], and `scope`.
 async fn logged_in(endpoint: &str, token: &str, refresh_token: Option<&str>, scope: Option<&str>) {
-    store_user_token_and_refresh_token(endpoint, "alice", token, Vec::new(), refresh_token, scope)
-        .await
-        .expect("store the login");
+    logged_in_until(endpoint, token, refresh_token, LOGIN_REFRESH_EXPIRES, scope).await;
 }
 
-/// A grant that answers `token` with `refresh_token`, recording the refresh token presented.
+async fn logged_in_until(
+    endpoint: &str,
+    token: &str,
+    refresh_token: Option<&str>,
+    refresh_expires: u64,
+    scope: Option<&str>,
+) {
+    store_user_token_and_refresh_token(
+        endpoint,
+        "alice",
+        token,
+        Vec::new(),
+        refresh_token,
+        refresh_expires,
+        scope,
+    )
+    .await
+    .expect("store the login");
+}
+
+/// A grant that answers `token` with `refresh_token`, expiring at [`GRANT_REFRESH_EXPIRES`],
+/// recording the refresh token presented.
 fn grant(
     token: String,
     refresh_token: Option<&'static str>,
     presented: &std::sync::Mutex<Vec<String>>,
-) -> impl FnOnce(String) -> std::future::Ready<Refreshed<std::io::Error>> {
+) -> impl FnOnce(String) -> std::future::Ready<Refreshed<TokenStoreError>> {
     move |refresh| {
         presented.lock().unwrap().push(refresh);
         std::future::ready(Refreshed::Token {
             token,
+            lifetime_ms: None,
             refresh_token: refresh_token.map(str::to_owned),
+            refresh_expires: GRANT_REFRESH_EXPIRES,
             scope: None,
         })
     }
@@ -427,10 +507,14 @@ async fn a_refresh_stores_the_new_token_and_the_rotated_refresh_token() {
             Some("openid offline_access".to_owned())
         ))
     );
+    assert_eq!(
+        load_refresh_expires(ENDPOINT, "alice").await,
+        Some(GRANT_REFRESH_EXPIRES)
+    );
 }
 
 /// RFC 6749 §6: an issuer that rotates no refresh token leaves the presented one valid, so the
-/// store keeps it.
+/// store keeps it. Its deadline is the answer's, since the refresh moved the idle deadline.
 #[tokio::test]
 async fn a_refresh_without_a_rotated_refresh_token_keeps_the_presented_one() {
     let _shared = STORE_FILE.read().await;
@@ -447,6 +531,10 @@ async fn a_refresh_without_a_rotated_refresh_token_keeps_the_presented_one() {
     assert_eq!(
         stored_login(ENDPOINT, "alice").await,
         Some((Some("refresh-1".to_owned()), None))
+    );
+    assert_eq!(
+        load_refresh_expires(ENDPOINT, "alice").await,
+        Some(GRANT_REFRESH_EXPIRES)
     );
 }
 
@@ -509,8 +597,9 @@ async fn a_refused_refresh_token_is_dropped() {
     })
     .await;
 
-    assert!(result.is_err_and(|err| err.is_internal()));
+    assert!(result.is_err_and(|err| err.is_not_authenticated()));
     assert_eq!(stored_login(ENDPOINT, "alice").await, Some((None, None)));
+    assert_eq!(load_refresh_expires(ENDPOINT, "alice").await, None);
     let stored = load_user_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens()).await;
     assert_eq!(stored.ok(), Some(expired));
 }
@@ -529,10 +618,14 @@ async fn an_unsent_refresh_keeps_the_refresh_token() {
     })
     .await;
 
-    assert!(result.is_err_and(|err| err.is_internal()));
+    assert!(result.is_err_and(|err| err.is_disconnected()));
     assert_eq!(
         stored_login(ENDPOINT, "alice").await,
         Some((Some("refresh-1".to_owned()), None))
+    );
+    assert_eq!(
+        load_refresh_expires(ENDPOINT, "alice").await,
+        Some(LOGIN_REFRESH_EXPIRES)
     );
 }
 
@@ -551,8 +644,9 @@ async fn a_failed_refresh_drops_the_refresh_token() {
     })
     .await;
 
-    assert!(result.is_err_and(|err| err.is_internal()));
+    assert!(result.is_err_and(|err| err.is_not_authenticated()));
     assert_eq!(stored_login(ENDPOINT, "alice").await, Some((None, None)));
+    assert_eq!(load_refresh_expires(ENDPOINT, "alice").await, None);
 }
 
 /// The refresh token is removed from the store's file before the grant is sent, so a process
@@ -595,15 +689,18 @@ async fn a_cancelled_refresh_leaves_the_refresh_token_removed() {
     let expired = jwt("alice", EXPIRED, 1);
     logged_in(ENDPOINT, &expired, Some("refresh-1"), None).await;
 
-    let cancelled = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        refresh_user_token(ENDPOINT, "alice", &expired, |_| {
-            std::future::pending::<Refreshed<std::io::Error>>()
-        }),
-    )
-    .await;
+    // Cancel once the grant has started rather than after a deadline: where opening the store is
+    // slow, as on the macOS CI runners, a deadline expires before the refresh token is removed.
+    let started = tokio::sync::Notify::new();
+    let refresh = refresh_user_token(ENDPOINT, "alice", &expired, |_| {
+        started.notify_one();
+        std::future::pending::<Refreshed<TokenStoreError>>()
+    });
+    tokio::select! {
+        result = refresh => panic!("the refresh ended without waiting for the grant: {result:?}"),
+        () = started.notified() => {}
+    }
 
-    assert!(cancelled.is_err(), "the grant never answers");
     assert_eq!(stored_login(ENDPOINT, "alice").await, Some((None, None)));
     let stored = load_user_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens()).await;
     assert_eq!(stored.ok(), Some(expired));
@@ -647,9 +744,11 @@ async fn concurrent_refreshes_present_the_refresh_token_once() {
         refresh_user_token(ENDPOINT, "alice", &expired, |refresh| async {
             presented.lock().unwrap().push(refresh);
             tokio::task::yield_now().await;
-            Refreshed::<std::io::Error>::Token {
+            Refreshed::<TokenStoreError>::Token {
                 token: fresh.clone(),
+                lifetime_ms: None,
                 refresh_token: Some("refresh-2".to_owned()),
+                refresh_expires: GRANT_REFRESH_EXPIRES,
                 scope: None,
             }
         })
@@ -684,9 +783,42 @@ async fn storing_a_refresh_token_replaces_it_and_storing_a_token_alone_keeps_it(
         stored_login(ENDPOINT, "alice").await,
         Some((Some("refresh-1".to_owned()), Some("openid".to_owned())))
     );
+    assert_eq!(
+        load_refresh_expires(ENDPOINT, "alice").await,
+        Some(LOGIN_REFRESH_EXPIRES)
+    );
 
     logged_in(ENDPOINT, &jwt("alice", VALID, 3), None, None).await;
     assert_eq!(stored_login(ENDPOINT, "alice").await, Some((None, None)));
+    assert_eq!(load_refresh_expires(ENDPOINT, "alice").await, None);
+}
+
+/// A refresh token stored without a deadline reads as refreshable with none, apart from no
+/// refresh token at all. A deadline given without a refresh token is not stored.
+#[tokio::test]
+async fn a_refresh_token_without_a_deadline_is_told_from_none() {
+    let _shared = STORE_FILE.read().await;
+    const ENDPOINT: &str = "oidc+https://login-no-deadline.test.invalid";
+
+    logged_in_until(
+        ENDPOINT,
+        &jwt("alice", VALID, 1),
+        Some("refresh-1"),
+        0,
+        None,
+    )
+    .await;
+    assert_eq!(load_refresh_expires(ENDPOINT, "alice").await, Some(0));
+
+    logged_in_until(
+        ENDPOINT,
+        &jwt("alice", VALID, 2),
+        None,
+        LOGIN_REFRESH_EXPIRES,
+        None,
+    )
+    .await;
+    assert_eq!(load_refresh_expires(ENDPOINT, "alice").await, None);
 }
 
 fn removed_refresh_tokens(removed: Vec<RemovedRefreshToken>) -> Vec<(String, String)> {
@@ -752,4 +884,131 @@ async fn removing_all_tokens_returns_every_refresh_token() {
         .await
         .expect("remove every token again");
     assert!(again.is_empty());
+}
+
+#[tokio::test]
+async fn receipt_round_trips_clamps_to_toml_max_and_legacy_entry_loads_as_empty() {
+    use lore_credential::token_store::TokenReceipt;
+    use lore_credential::token_store::load_stored_token_from_store;
+    use lore_credential::token_store::store_user_token_and_refresh_token_with_receipt;
+
+    let _alone = STORE_FILE.write().await;
+    const ENDPOINT: &str = "oidc+https://receipt-roundtrip.test.invalid";
+
+    // Round-trip a populated receipt through disk and verify u64::MAX is clamped for TOML i64.
+    let huge_receipt = TokenReceipt {
+        received_at: Some(1_700_000_000_000),
+        lifetime_ms: Some(u64::MAX),
+    };
+    store_user_token_and_refresh_token_with_receipt(
+        ENDPOINT,
+        "alice",
+        "token-with-receipt",
+        Vec::new(),
+        Some("refresh-1"),
+        0,
+        None,
+        huge_receipt,
+    )
+    .await
+    .expect("store with huge lifetime_ms");
+
+    let file = store_file().expect("the token store's file");
+    let raw = std::fs::read_to_string(&file).expect("read tokenstore.toml");
+    assert!(raw.contains("received_at"), "{raw}");
+    assert!(raw.contains("lifetime_ms"), "{raw}");
+
+    let stored = load_stored_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens())
+        .await
+        .expect("load stored token");
+    assert_eq!(stored.token, "token-with-receipt");
+    assert_eq!(stored.receipt.received_at, Some(1_700_000_000_000));
+    assert_eq!(stored.receipt.lifetime_ms, Some(i64::MAX as u64));
+
+    // Refresh persists the new lifetime_ms (clamped) and refreshes received_at.
+    let fresh = jwt("alice", VALID, 9);
+    let fresh_clone = fresh.clone();
+    refresh_user_token(ENDPOINT, "alice", "token-with-receipt", |_| {
+        std::future::ready(Refreshed::<TokenStoreError>::Token {
+            token: fresh_clone,
+            lifetime_ms: Some(3_600_000),
+            refresh_token: Some("refresh-2".to_owned()),
+            refresh_expires: GRANT_REFRESH_EXPIRES,
+            scope: None,
+        })
+    })
+    .await
+    .expect("refresh succeeds");
+    let refreshed = load_stored_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens())
+        .await
+        .expect("load refreshed token");
+    assert_eq!(refreshed.token, fresh);
+    assert!(refreshed.receipt.received_at.is_some());
+    assert_eq!(refreshed.receipt.lifetime_ms, Some(3_600_000));
+
+    // Strip receipt fields from the on-disk TOML and reload to simulate an entry written by an
+    // older client.
+    let raw_after_refresh = std::fs::read_to_string(&file).expect("read tokenstore.toml");
+    let legacy_raw: String = raw_after_refresh
+        .lines()
+        .filter(|line| {
+            !line.trim_start().starts_with("received_at")
+                && !line.trim_start().starts_with("lifetime_ms")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file, legacy_raw).expect("write legacy tokenstore.toml");
+    let _ = remove_user_token_if(ENDPOINT, "alice", "non-matching").await;
+
+    let reloaded = load_stored_token_from_store(ENDPOINT, "alice", vulnerable_all_tokens())
+        .await
+        .expect("load legacy entry from disk");
+    assert_eq!(reloaded.token, fresh);
+    assert_eq!(reloaded.receipt, TokenReceipt::default());
+}
+
+#[test]
+fn logins_in_map_are_the_identity_tokens_the_domain_accepts() {
+    let login = |user_id: &str, domains: &[&str]| {
+        IdentityToken::new(
+            user_id,
+            "sealed",
+            domains.iter().map(|domain| domain.to_string()).collect(),
+            None,
+            None,
+        )
+    };
+    let map = TokenMap::new(vec![
+        RemoteIdentity::new(
+            "https://auth.example.com",
+            vec![
+                login("other-domain", &[".other.example", "auth.example.com"]),
+                login("accepted", &[".example.com"]),
+                login("legacy", &[]),
+                login("look-alike", &[".badexample.com"]),
+            ],
+        ),
+        RemoteIdentity::new(
+            "https://auth.example.com/0123456789abcdef0123456789abcdef",
+            vec![login("authorization", &[".example.com"])],
+        ),
+        RemoteIdentity::new(
+            "https://second.example.net",
+            vec![login("second", &["example.com"])],
+        ),
+    ]);
+
+    assert_eq!(
+        logins_in_map(&map, "lore.example.com"),
+        [
+            (
+                "https://auth.example.com".to_string(),
+                vec!["accepted".to_string()]
+            ),
+            (
+                "https://second.example.net".to_string(),
+                vec!["second".to_string()]
+            ),
+        ]
+    );
 }

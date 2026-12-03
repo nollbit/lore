@@ -67,8 +67,10 @@ impl Authentication for Provider {
             user_id: "alice".into(),
             user_name: "Alice".into(),
             expires_ms: 2_000_000_000_000,
+            lifetime_ms: None,
             acceptable_root_domains: vec!["example.com".into()],
             refresh_token: Some("refresh-two".into()),
+            refresh_expires_ms: 0,
             scope: None,
         })
     }
@@ -89,11 +91,11 @@ impl Authentication for Provider {
     ) -> Result<AuthorizationToken, ProtocolError> {
         unreachable!()
     }
-    async fn exchange_for_custom_resource(
+    async fn exchange_for_custom_resources(
         &self,
         _auth_url: &str,
         _authn_token: &str,
-        _resource_id: &str,
+        _resource_ids: &[&str],
         _correlation_id: &str,
     ) -> Result<AuthorizationToken, ProtocolError> {
         unreachable!()
@@ -112,6 +114,7 @@ async fn refresh_worker() {
             EXPIRED,
             vec!["example.com".into()],
             Some("refresh-one"),
+            0,
             None,
         )
         .await
@@ -137,7 +140,10 @@ fn rotation_is_shared_across_processes() {
     let dir = std::env::temp_dir().join(format!(
         "lore-refresh-{}-{}",
         std::process::id(),
-        rand::random::<u64>()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     std::fs::create_dir(&dir).unwrap();
     let worker = |mode: &str| {

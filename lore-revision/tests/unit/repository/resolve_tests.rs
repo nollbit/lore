@@ -8,12 +8,17 @@ use lore_base::error::NotAuthenticated;
 use lore_base::error::NotFound;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_base::types::Scope;
+use lore_base::types::ScopeId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::resolve_on;
 use lore_transport::MetadataSetResult;
 use lore_transport::ProtocolError;
 use lore_transport::Repository;
 use lore_transport::RepositoryData;
+use lore_transport::error::RepositoryRenameError;
+use lore_transport::error::ScopeRequestError;
+use lore_transport::types::ScopeQuery;
 
 const REPOSITORY: &str = "00112233445566778899aabbccddeeff";
 
@@ -122,6 +127,44 @@ impl Repository for Service {
         _new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError> {
         Err(ProtocolError::internal("not used by this test"))
+    }
+
+    async fn rename(&self, _id: RepositoryId, _name: &str) -> Result<(), RepositoryRenameError> {
+        Err(RepositoryRenameError::internal("not used by this test"))
+    }
+
+    async fn scope_create(
+        &self,
+        _repository: RepositoryId,
+        _id: ScopeId,
+        _name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        Err(ScopeRequestError::internal("not used by this test"))
+    }
+
+    async fn scope_get(
+        &self,
+        _repository: RepositoryId,
+        _query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError> {
+        Err(ScopeRequestError::internal("not used by this test"))
+    }
+
+    async fn scope_rename(
+        &self,
+        _repository: RepositoryId,
+        _id: ScopeId,
+        _name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        Err(ScopeRequestError::internal("not used by this test"))
+    }
+
+    async fn scope_archive(
+        &self,
+        _repository: RepositoryId,
+        _id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError> {
+        Err(ScopeRequestError::internal("not used by this test"))
     }
 }
 

@@ -56,6 +56,63 @@ fn diff_negative_context_reaches_parser() {
     assert!(err.contains("non-negative integer"), "got: {err}");
 }
 
+/// The command lines of the diff commands that list files, which take the display flags only with
+/// `--file-diff`.
+const LISTING_DIFFS: [&[&str]; 2] = [
+    &["lore", "revision", "diff", "1"],
+    &["lore", "branch", "diff", "main"],
+];
+
+/// Each display flag of the diff commands, with its value.
+const DISPLAY_FLAGS: [&[&str]; 4] = [
+    &["-U", "1"],
+    &["--context", "1"],
+    &["--ignore-space-at-eol"],
+    &["--ignore-space-change"],
+];
+
+/// The display flags, each given once.
+const EVERY_DISPLAY_FLAG: [&str; 4] = ["-U", "1", "--ignore-space-at-eol", "--ignore-space-change"];
+
+fn parse(command: &[&str], flags: &[&str]) -> Result<lore_client::cli::LoreCli, clap::Error> {
+    use clap::Parser;
+    lore_client::cli::LoreCli::try_parse_from(command.iter().chain(flags))
+}
+
+#[test]
+fn listing_diffs_parse_without_file_diff() {
+    for command in LISTING_DIFFS {
+        assert!(parse(command, &[]).is_ok(), "{command:?}");
+    }
+}
+
+#[test]
+fn listing_diffs_refuse_a_display_flag_without_file_diff() {
+    for command in LISTING_DIFFS {
+        for flag in DISPLAY_FLAGS {
+            let kind = parse(command, flag).err().map(|error| error.kind());
+            assert_eq!(
+                kind,
+                Some(clap::error::ErrorKind::MissingRequiredArgument),
+                "{command:?} {flag:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn listing_diffs_take_the_display_flags_with_file_diff() {
+    for command in LISTING_DIFFS {
+        let flags = [&["--file-diff"][..], &EVERY_DISPLAY_FLAG].concat();
+        assert!(parse(command, &flags).is_ok(), "{command:?}");
+    }
+}
+
+#[test]
+fn file_diff_takes_the_display_flags() {
+    assert!(parse(&["lore", "file", "diff"], &EVERY_DISPLAY_FLAG).is_ok());
+}
+
 fn file_audit_args(max_revisions: u32) -> FileAuditArgs {
     FileAuditArgs {
         path: "file.txt".to_string(),
@@ -122,6 +179,20 @@ fn audit_span_of_one_line_prints_the_line() {
 fn audit_date_without_a_timestamp_prints_a_placeholder() {
     assert_eq!(audit_date(0), "-");
     assert_eq!(audit_date(1_758_585_600_000), "2025-09-23");
+}
+
+/// The timestamp is read as signed: the largest one is a millisecond before the epoch, and one
+/// outside the years -9999 to 9999 prints the placeholder.
+#[test]
+fn audit_date_reads_the_timestamp_as_signed() {
+    assert_eq!(audit_date(u64::MAX), "1969-12-31");
+    assert_eq!(audit_date(1 << 63), "-");
+}
+
+#[test]
+fn audit_date_past_the_year_9999_prints_a_placeholder() {
+    assert_eq!(audit_date(253_402_300_799_999), "9999-12-31");
+    assert_eq!(audit_date(253_402_300_800_000), "-");
 }
 
 /// `--max-revisions 0` removes the bound, which the library asks for as the

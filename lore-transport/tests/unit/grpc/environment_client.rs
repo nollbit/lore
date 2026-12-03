@@ -49,6 +49,7 @@ fn an_advertised_provider_maps_empty_strings_to_none() {
         resource_template: "https://lore.example.com/partitions/{id}".to_string(),
         scope_template: String::new(),
         token_exchange_issuer: "https://auth.example.com".to_string(),
+        client_credentials_scopes: vec!["lore".to_string()],
         ..Default::default()
     }));
     assert_eq!(
@@ -61,6 +62,7 @@ fn an_advertised_provider_maps_empty_strings_to_none() {
             resource_template: Some("https://lore.example.com/partitions/{id}".to_string()),
             scope_template: None,
             token_exchange_issuer: Some("https://auth.example.com".to_string()),
+            client_credentials_scopes: vec!["lore".to_string()],
         })
     );
 }
@@ -84,4 +86,28 @@ fn an_advertised_identity_claim_is_ignored() {
             ..Default::default()
         })
     );
+}
+
+fn environment_advertising(config: proto::Config) -> EnvironmentConfig {
+    proto::Environment {
+        endpoint: None,
+        config: Some(config),
+        oidc: None,
+    }
+    .into()
+}
+
+#[test]
+fn an_advertised_lock_batch_limit_maps_to_some() {
+    let environment = environment_advertising(proto::Config {
+        max_lock_batch: 42,
+        ..Default::default()
+    });
+    assert_eq!(environment.max_lock_batch(), Some(42));
+}
+
+#[test]
+fn a_zero_lock_batch_limit_maps_to_none() {
+    let environment = environment_advertising(proto::Config::default());
+    assert_eq!(environment.max_lock_batch(), None);
 }

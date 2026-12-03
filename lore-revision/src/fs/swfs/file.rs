@@ -4,8 +4,11 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::swfs::api_interface::SwfsInterfaceError;
 use crate::fs::swfs::api_interface::swfs_api::SWFSFInfo;
 use crate::fs::swfs::api_interface::swfs_api::SWFSFile;
-use crate::fs::swfs::api_interface::swfs_api::swfs_u16;
+use crate::fs::swfs::api_interface::swfs_api::swfs_u32;
 use crate::fs::swfs::api_interface::swfs_api::swfs_u64;
+
+/// `FILE_ATTRIBUTE_DIRECTORY`, set in an `SWFSFile`'s attributes for a directory.
+pub const DIRECTORY_ATTRIBUTE: swfs_u64 = 0x10;
 
 pub struct SwfsFileArray {
     files: Box<[SwfsFile]>,
@@ -27,12 +30,36 @@ impl SwfsFileArray {
         this
     }
 
+    /// Each entry's name, whether it is a directory, and its size, for a test of a listing.
+    #[cfg(feature = "test-util")]
+    pub fn entries(&self) -> Vec<(String, bool, u64)> {
+        self.files
+            .iter()
+            .map(|file| {
+                let name = unsafe { std::ffi::CStr::from_ptr(file.file.path) }
+                    .to_string_lossy()
+                    .into_owned();
+                (
+                    name,
+                    file.file.finfo.attrs & DIRECTORY_ATTRIBUTE != 0,
+                    file.file.finfo.size,
+                )
+            })
+            .collect()
+    }
+
     pub fn array_ptr(&self) -> *const SWFSFile {
         if self.files.is_empty() {
             std::ptr::null()
         } else {
             self.files.as_ptr().cast()
         }
+    }
+}
+
+impl std::fmt::Debug for SwfsFileArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SwfsFileArray({} files)", self.files.len())
     }
 }
 
@@ -56,19 +83,22 @@ impl SwfsFile {
     pub fn new(
         name: CString,
         file_info: &FileInfo,
-        flags: Option<swfs_u16>,
+        flags: Option<swfs_u32>,
     ) -> Result<SwfsFile, SwfsInterfaceError> {
         let name = name.into_raw();
         Ok(Self {
             file: SWFSFile {
                 path: name,
                 finfo: SWFSFInfo {
-                    time_create: file_info.mtime(),
-                    time_write: file_info.mtime(),
+                    // SWFS gives a time to what the client gives none: the time of the thaw
+                    // that names it, or of the last thaw for what is first listed later. A file
+                    // that is to keep the time SWFS reported for it is given it with
+                    // `set_times`.
+                    time_create: 0,
+                    time_write: 0,
                     size: file_info.size(),
                     attrs: if file_info.is_dir() {
-                        // FILE_ATTRIBUTE_DIRECTORY
-                        0x00000010
+                        DIRECTORY_ATTRIBUTE
                     } else {
                         0
                     },
@@ -76,6 +106,8 @@ impl SwfsFile {
                 file_index: 0,
                 mod_flags: flags.unwrap_or(0),
                 next: std::ptr::null_mut(),
+                // SWFS ignores it in the entries a client hands in.
+                source_path: std::ptr::null_mut(),
             },
         })
     }
@@ -84,16 +116,12 @@ impl SwfsFile {
         &self.file
     }
 
-    /// Stamps the create and write times SWFS reports for this entry.
-    ///
-    /// For callers whose [`FileInfo`] carries no time of its own:
-    /// [`FileInfo::Directory`] holds none, so a directory entry built from one
-    /// reports zero for both, and a caller that knows the time has nowhere to
-    /// put it. Takes the value already in SWFS's own units rather than a
-    /// `FileInfo`, because a caller reading the clock gets the platform's file
-    /// time, not the Unix milliseconds a `FileInfo` holds.
-    pub fn set_times(&mut self, time: swfs_u64) {
-        self.file.finfo.time_create = time;
-        self.file.finfo.time_write = time;
+    /// Gives the entry the create and write times SWFS itself reported for the file, in its
+    /// units, so SWFS keeps them rather than giving the file the time of the thaw. SWFS takes a
+    /// time from an entry of a directory listing: for a file that is there already it ignores
+    /// the one in a thaw's entry.
+    pub fn set_times(&mut self, created: swfs_u64, written: swfs_u64) {
+        self.file.finfo.time_create = created;
+        self.file.finfo.time_write = written;
     }
 }

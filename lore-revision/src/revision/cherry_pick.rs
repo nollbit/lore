@@ -30,11 +30,12 @@ use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::runtime::execution_context;
 use crate::stage;
 use crate::stage::StageError;
+use crate::state::NodeMapping;
 use crate::state::State;
 
 /// Event data reported at the start of a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickStartBeginEventData {
     /// Branch identifier.
@@ -47,7 +48,7 @@ pub struct LoreCherryPickStartBeginEventData {
 
 /// Event data reported at the end of a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickStartEndEventData {
     /// Progress statistics for the applied changes.
@@ -60,7 +61,7 @@ pub struct LoreCherryPickStartEndEventData {
 
 /// Event data reported at the start of aborting a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickAbortBeginEventData {
     /// Identifier of the staged revision being discarded.
@@ -71,7 +72,9 @@ pub struct LoreCherryPickAbortBeginEventData {
 
 /// Event data reported at the end of aborting a cherry-pick.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickAbortEndEventData {
     /// Unused placeholder field.
@@ -80,7 +83,7 @@ pub struct LoreCherryPickAbortEndEventData {
 
 /// Event data reported for a file in conflict during a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickConflictFileEventData {
     /// Path of the file.
@@ -89,7 +92,7 @@ pub struct LoreCherryPickConflictFileEventData {
 
 /// Event data reported when a file is unresolved during a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickUnresolveFileEventData {
     /// Path of the file.
@@ -98,7 +101,7 @@ pub struct LoreCherryPickUnresolveFileEventData {
 
 /// Event data reported when a revision is unresolved during a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickUnresolveRevisionEventData {
     /// Repository identifier.
@@ -109,7 +112,7 @@ pub struct LoreCherryPickUnresolveRevisionEventData {
 
 /// Event data reported when a file is resolved during a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickResolveFileEventData {
     /// Path of the file.
@@ -118,7 +121,7 @@ pub struct LoreCherryPickResolveFileEventData {
 
 /// Event data reported when a revision is resolved during a cherry-pick.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreCherryPickResolveRevisionEventData {
     /// Repository identifier.
@@ -173,7 +176,6 @@ pub(crate) async fn cherry_pick(
 
     let target_revision = state_current.revision();
 
-    // Get target revision number for begin event
     let source_state = State::deserialize(repository.clone(), revision)
         .await
         .forward::<MergeError>("deserializing source state")?;
@@ -181,7 +183,9 @@ pub(crate) async fn cherry_pick(
     let source_revision = source_state.revision();
     let base_revision = source_state.parent_self();
 
-    lore_info!("Starting cherry-pick of revision {target_revision}");
+    lore_info!(
+        "Starting cherry-pick of revision {source_revision} onto revision {target_revision}"
+    );
     event::LoreEvent::CherryPickStartBegin(LoreCherryPickStartBeginEventData {
         branch: current_branch,
         revision: source_revision,
@@ -210,7 +214,7 @@ pub(crate) async fn cherry_pick(
         repository.clone(),
         token,
         diff,
-        state_current.clone(),
+        NodeMapping::root(repository.clone(), state_current.clone()),
         MergeType::CherryPick,
         false,
         current_branch,
@@ -312,10 +316,12 @@ pub(crate) async fn cherry_pick_restart(
         .await
         .forward::<MergeError>("loading staged revision metadata")?;
 
-    let state_merge =
-        State::deserialize(repository.clone(), state_staged_metadata.cherry_picked_from)
-            .await
-            .forward::<MergeError>("deserializing cherry-picked-from state")?;
+    let cherry_picked_from = state_staged_metadata.cherry_picked_from.ok_or_else(|| {
+        MergeError::internal("The cherry-pick in progress has no valid cherry-picked-from revision")
+    })?;
+    let state_merge = State::deserialize(repository.clone(), cherry_picked_from)
+        .await
+        .forward::<MergeError>("deserializing cherry-picked-from state")?;
 
     let include_same = true;
     let diff = revision::diff3_collect(

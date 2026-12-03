@@ -3,8 +3,8 @@
 //! A loopback QUIC server speaking just enough of lore-storage/0.4 for client tests: session
 //! start and stop, the client's user agent, and `get` of any address on a live session, recording
 //! the authorization each session start presents and the partition of the session each `get` ran
-//! under. Every other command is answered with an empty success. A test can fault the stream that
-//! answers a request ([`StreamFault`]).
+//! under. An [`ECHO`] request is answered with its payload, and every other command with an empty
+//! success. A test can fault the stream that answers a request ([`StreamFault`]).
 //!
 //! Each connection serves one `get` at a time. How the server answers is its [`Answering`]. Its
 //! reading of request payloads can be paused, so that a client's large write is held.
@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use lore_base::types::Partition;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::connection::SuppliedCredentials;
 use lore_transport::quic::QuicServiceError;
+use lore_transport::quic::client::CongestionAlgorithm;
 use lore_transport::quic::command_header::COMMAND_HEADER_SIZE_V4;
 use lore_transport::quic::command_header::CommandHeader;
 use lore_transport::quic::storage_service::Command;
@@ -42,7 +44,11 @@ pub(crate) const PAYLOAD_SIZE: usize = 1024;
 
 /// How far a client may write ahead of what the server has read on one stream: small, so that a
 /// large request whose payload the server is not reading holds the client's write.
-const STREAM_WINDOW: u32 = 16 * 1024;
+pub(crate) const STREAM_WINDOW: u32 = 16 * 1024;
+
+/// The command the server answers with its request's payload, so that a test can check that a
+/// frame arrived whole.
+pub(crate) const ECHO: Command = Command::Copy;
 
 /// The partition test sessions are started for.
 pub(crate) fn test_partition() -> Partition {
@@ -77,6 +83,7 @@ pub(crate) struct TestStorageServer {
     presented: Arc<parking_lot::Mutex<Vec<String>>>,
     reading: tokio::sync::watch::Sender<bool>,
     fault: Arc<parking_lot::Mutex<Option<StreamFault>>>,
+    closed: Arc<AtomicUsize>,
     endpoint: quinn::Endpoint,
 }
 
@@ -233,14 +240,16 @@ impl TestStorageServer {
         let presented: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let reading = tokio::sync::watch::Sender::new(true);
         let fault: Arc<parking_lot::Mutex<Option<StreamFault>>> = Arc::default();
+        let closed: Arc<AtomicUsize> = Arc::default();
 
         let accepting = endpoint.clone();
-        let (accepted, accepted_sessions, logged, read, armed) = (
+        let (accepted, accepted_sessions, logged, read, armed, ended) = (
             gets.clone(),
             sessions.clone(),
             presented.clone(),
             reading.subscribe(),
             fault.clone(),
+            closed.clone(),
         );
         lore_spawn!(async move {
             while let Some(incoming) = accepting.accept().await {
@@ -261,6 +270,7 @@ impl TestStorageServer {
                         presented: logged.clone(),
                         reading: read.clone(),
                         fault: armed.clone(),
+                        closed: ended.clone(),
                     }),
                 ));
             }
@@ -273,6 +283,7 @@ impl TestStorageServer {
             presented,
             reading,
             fault,
+            closed,
             endpoint,
         }
     }
@@ -291,6 +302,11 @@ impl TestStorageServer {
     /// Connections accepted so far.
     pub fn accepted_connections(&self) -> usize {
         self.gets.lock().len()
+    }
+
+    /// Accepted connections that have closed so far.
+    pub fn closed_connections(&self) -> usize {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// The authorizations session starts presented so far, in order.
@@ -371,6 +387,15 @@ impl TestStorageServer {
 
     /// Opens one storage connection.
     pub async fn connect_client(&self) -> Arc<StorageClient> {
+        self.connect_client_running(CongestionAlgorithm::default())
+            .await
+    }
+
+    /// Opens one storage connection, running `congestion_algorithm`.
+    pub async fn connect_client_running(
+        &self,
+        congestion_algorithm: CongestionAlgorithm,
+    ) -> Arc<StorageClient> {
         StorageClient::connect(
             Weak::new(),
             &self.url,
@@ -380,6 +405,7 @@ impl TestStorageServer {
             test_partition(),
             &Arc::new(SuppliedCredentials::default()),
             None,
+            congestion_algorithm,
         )
         .await
         .expect("connect to the test server")
@@ -401,7 +427,7 @@ impl TestStorageServer {
 
 /// What the streams of one connection share: the `get`s it served, the lock that serves them one
 /// at a time, its sessions, how it answers, and the server's record of authorizations presented,
-/// whether it reads payloads and its armed fault.
+/// whether it reads payloads, its armed fault and its count of closed connections.
 struct Served {
     gets: Arc<AtomicU64>,
     serial: tokio::sync::Mutex<()>,
@@ -410,12 +436,14 @@ struct Served {
     presented: Arc<parking_lot::Mutex<Vec<String>>>,
     reading: tokio::sync::watch::Receiver<bool>,
     fault: Arc<parking_lot::Mutex<Option<StreamFault>>>,
+    closed: Arc<AtomicUsize>,
 }
 
 async fn serve_connection(connection: quinn::Connection, served: Arc<Served>) {
     while let Ok((send, recv)) = connection.accept_bi().await {
         lore_spawn!(serve_stream(send, recv, served.clone()));
     }
+    served.closed.fetch_add(1, Ordering::Relaxed);
 }
 
 async fn serve_stream(
@@ -431,6 +459,7 @@ async fn serve_stream(
         presented,
         reading,
         fault,
+        closed: _,
     } = &*served;
     let mut reading = reading.clone();
     let mut header_bytes = [0u8; COMMAND_HEADER_SIZE_V4];
@@ -456,6 +485,7 @@ async fn serve_stream(
             command if command == Command::Get as u8 => {
                 serve_get(header.session_id, gets, serial, sessions, answering).await
             }
+            command if command == ECHO as u8 => Ok(Bytes::from(request)),
             _ => Ok(Bytes::new()),
         };
         let (response_header, length) = match &response {
@@ -499,7 +529,7 @@ async fn hold_faulted(
 
 /// The authorization a session start presents, after its action, partition, correlation id and
 /// the authorization's length.
-fn presented_authorization(request: &[u8]) -> String {
+pub(crate) fn presented_authorization(request: &[u8]) -> String {
     let length_at = 18 + usize::from(request[17]);
     let length = usize::from(u16::from_le_bytes([
         request[length_at],

@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 
 use crate::change;
 use crate::change::NodeChange;
+use crate::errors::Cancelled;
 use crate::errors::InvalidArguments;
 use crate::errors::SlowDown;
 use crate::filter::FilterMode;
@@ -27,6 +28,7 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum DiffError {
+    Cancelled,
     InvalidArguments,
     SlowDown,
 }
@@ -177,18 +179,19 @@ async fn diff_filesystem_paths_in(
             let mut exists_in_state = false;
             let mut exists_in_filesystem = false;
 
-            let node_link = state_from
-                .find_node_link(repository.clone(), path.as_str())
+            let found = state_from
+                .locate_node(repository.clone(), path.as_str())
                 .await
                 .unwrap_or_default();
-            if node_link.is_valid() {
+            if found.is_valid() {
                 exists_in_state = true;
             } else {
                 let repository_path = path.clone();
                 exists_in_filesystem = operation
                     .file_info(&repository_path)
                     .await
-                    .is_ok_and(|info| info.exists());
+                    .forward_any::<DiffError>("Failed to describe a path to diff")?
+                    .exists();
             }
 
             if !exists_in_state && !exists_in_filesystem {

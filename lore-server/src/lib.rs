@@ -21,6 +21,7 @@ pub mod store;
 pub mod telemetry;
 pub mod tls;
 pub mod topology;
+pub mod uds;
 pub mod util;
 
 #[cfg(not(feature = "test-util"))]
@@ -33,3 +34,5 @@ pub mod correlation;
 fn init_test_policies() {
     lore_storage::assume_server_policies();
 }
+#[cfg(feature = "test-util")]
+pub mod test_util;

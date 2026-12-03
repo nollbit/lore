@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use lore_storage::ContentHandle;
 use lore_storage::ContentSource;
 use lore_storage::WindowRead;
 use tokio::io;
@@ -15,6 +16,9 @@ async fn infer_into_buffer(source: &ContentSource<'_>, max: u64) -> io::Result<b
     handle.read_all(std::cmp::min(max, size) as usize).await
 }
 
+/// How much of a file's content the checks for diffable content read.
+pub const DIFFABLE_HEAD: usize = 4 * 1024;
+
 pub fn infer_type_by_slice(buffer: &[u8]) -> Option<&str> {
     // Is it containing a magic marker known to the infer crate?
     if let Some(kind) = infer::get(buffer) {
@@ -24,28 +28,17 @@ pub fn infer_type_by_slice(buffer: &[u8]) -> Option<&str> {
     None
 }
 
-pub fn infer_is_utf8_by_slice(buffer: &[u8]) -> bool {
-    // Is it containing a valid utf8 string?
-    std::str::from_utf8(buffer).is_ok()
-}
-
+/// Whether `buffer` begins with the Unreal package tag, in either byte order.
 pub fn infer_is_upackage_by_slice(buffer: &[u8]) -> bool {
-    // Is it containing an unreal magic marker?
-    if buffer.len() >= 4 {
-        let package_file_tag = vec![0x9E, 0x2A, 0x83, 0xC1];
-        if buffer[..4] == package_file_tag {
-            return true;
-        }
-
-        let package_file_tag_swapped = vec![0xC1, 0x83, 0x2A, 0x9E];
-        if buffer[..4] == package_file_tag_swapped {
-            return true;
-        }
-    }
-
-    false
+    matches!(
+        buffer.get(..4),
+        Some([0x9E, 0x2A, 0x83, 0xC1] | [0xC1, 0x83, 0x2A, 0x9E])
+    )
 }
 
+/// Whether `buffer`, a file's content or its first bytes, is text to diff: not empty, not an
+/// Unreal package, of no MIME type but HTML, shell script and XML, and UTF-8, where a character
+/// cut short at the end of `buffer` counts.
 pub fn infer_is_diffable_by_slice(buffer: &[u8]) -> bool {
     // Check if it's an unreal asset.
     if infer_is_upackage_by_slice(buffer) {
@@ -61,20 +54,8 @@ pub fn infer_is_diffable_by_slice(buffer: &[u8]) -> bool {
         return false;
     }
 
-    // Check if it's a utf8 string.
-    // Do this on substrings to disregard utf8 truncation at the end of the buffer.
-    for n in 0..3 {
-        let len = buffer.len() - n;
-        if len == 0 {
-            return false;
-        }
-
-        if infer_is_utf8_by_slice(&buffer[..len]) {
-            return true;
-        }
-    }
-
-    false
+    !buffer.is_empty()
+        && std::str::from_utf8(buffer).map_or_else(|cut| cut.error_len().is_none(), |_| true)
 }
 
 /// Check if conflict markers are present in line.
@@ -123,6 +104,17 @@ pub fn infer_is_conflicted_by_str(text: &str) -> bool {
     false
 }
 
+/// What [`infer_is_conflicted`] reads at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictMarkers {
+    /// A file holding conflict markers.
+    Present,
+    /// A file holding none, or one that cannot be opened for another reason than its absence.
+    Absent,
+    /// No file.
+    NoFile,
+}
+
 /// Window size for the streaming line scan in [`infer_is_conflicted`].
 #[lore_macro::test_pub]
 const SCAN_WINDOW: usize = 64 * 1024;
@@ -135,9 +127,10 @@ const SCAN_WINDOW: usize = 64 * 1024;
 ///
 /// # Return value
 ///
-/// * `Ok(true)` if there are conflict markers in `source`.
-/// * `Ok(false)` if there are no conflict markers in `source`.
-/// * `Ok(false)` if `source` cannot be opened, which a path holding nothing answers.
+/// * `Ok(ConflictMarkers::Present)` if there are conflict markers in `source`.
+/// * `Ok(ConflictMarkers::Absent)` if there are none, or `source` cannot be opened for another
+///   reason than its absence.
+/// * `Ok(ConflictMarkers::NoFile)` if `source` holds no file to open.
 /// * `Error()` if an I/O error occurs.
 ///
 /// # Notes
@@ -148,7 +141,25 @@ const SCAN_WINDOW: usize = 64 * 1024;
 ///
 /// Reads through the source rather than a host path, so content a provider serves rather than
 /// the filesystem is scanned where it is held.
-pub async fn infer_is_conflicted(source: &ContentSource<'_>) -> Result<bool, std::io::Error> {
+pub async fn infer_is_conflicted(
+    source: &ContentSource<'_>,
+) -> Result<ConflictMarkers, std::io::Error> {
+    // TODO(mjansson): Fuse the open and the first window read through an `open_read_head` on
+    // `ContentSource`, which naming a host path did in one dispatch.
+    let (handle, file_size) = match source.open_once().await {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ConflictMarkers::NoFile),
+        Err(_) => return Ok(ConflictMarkers::Absent),
+    };
+    Ok(if holds_conflict_markers(&handle, file_size).await? {
+        ConflictMarkers::Present
+    } else {
+        ConflictMarkers::Absent
+    })
+}
+
+/// Whether the `file_size` bytes `handle` reads hold conflict markers.
+async fn holds_conflict_markers(handle: &ContentHandle, file_size: u64) -> io::Result<bool> {
     /// Mirrors the previous line reader: a line that is not valid UTF-8
     /// ends the scan as not-conflicted.
     enum LineScan {
@@ -164,12 +175,6 @@ pub async fn infer_is_conflicted(source: &ContentSource<'_>) -> Result<bool, std
             Err(_) => LineScan::NotText,
         }
     }
-
-    // TODO(mjansson): Fuse the open and the first window read through an `open_read_head` on
-    // `ContentSource`, which naming a host path did in one dispatch.
-    let Ok((handle, file_size)) = source.open_once().await else {
-        return Ok(false);
-    };
 
     // One buffer for every window: the scan carries its trailing partial line in `carry`, so a
     // window is scanned and refilled rather than held. Sized to the first window, the largest
@@ -233,7 +238,6 @@ pub async fn infer_is_conflicted(source: &ContentSource<'_>) -> Result<bool, std
 ///
 /// * `source` - Where the content to check is read from.
 pub async fn infer_is_diffable(source: &ContentSource<'_>) -> io::Result<bool> {
-    // Inspect the first 4 KiB of the content at most.
-    let buffer = infer_into_buffer(source, 4 * 1024).await?;
+    let buffer = infer_into_buffer(source, DIFFABLE_HEAD as u64).await?;
     Ok(infer_is_diffable_by_slice(buffer.as_ref()))
 }

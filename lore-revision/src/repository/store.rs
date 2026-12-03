@@ -25,7 +25,7 @@ use crate::util::serde::u8_as_bool;
 
 /// Result of a query against the immutable store for a single fragment.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryStoreImmutableQueryEventData {
     /// Address of fragment
@@ -115,13 +115,12 @@ async fn immutable_query_address(
     }
 
     if !local
-        && let Ok(remote) = repository.remote().await
         && let Ok(remote_storage) = {
             let correlation_id = crate::lore::execution_context()
                 .globals()
                 .correlation_id
                 .to_string();
-            remote.session(repository.id, &correlation_id).await
+            crate::immutable::pooled_session(&repository, &correlation_id).await
         }
         && let Ok(result) = remote_storage
             .query(&[address])
@@ -174,7 +173,11 @@ async fn immutable_query_address(
     {
         // Query the subfragments
         let payload = payload.to_aligned::<FragmentReference>();
-        for reference in payload.as_type_slice::<FragmentReference>() {
+        for reference in payload
+            .as_type_slice::<FragmentReference>()
+            .iter()
+            .filter(|reference| !reference.is_hole())
+        {
             let repository = repository.clone();
             let reference_address = Address {
                 hash: reference.hash,
