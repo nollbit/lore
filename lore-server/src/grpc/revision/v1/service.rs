@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use super::branch_create;
 use super::branch_delete;
 use super::branch_get;
 use super::branch_list;
+use super::branch_list::BranchListReads;
 use super::branch_metadata_get;
 use super::branch_metadata_set;
 use super::branch_push;
@@ -56,7 +58,7 @@ pub struct RevisionListInstruments {
 /// namespace. Standalone so the constructor can mint histograms before
 /// `LoreRevisionV1Service` exists.
 #[derive(Clone)]
-struct RevisionServiceInstrumentProvider;
+pub struct RevisionServiceInstrumentProvider;
 
 impl InstrumentProvider for RevisionServiceInstrumentProvider {
     fn namespace(&self) -> &'static str {
@@ -70,6 +72,9 @@ impl InstrumentProvider for RevisionServiceInstrumentProvider {
 #[derive(Clone)]
 pub struct LoreRevisionV1Service {
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    /// The store that reads through `immutable_store` fill with what they read. `None` where they
+    /// fill none.
+    local_tier: Option<Arc<dyn lore_storage::ImmutableStore>>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     notification: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -78,6 +83,9 @@ pub struct LoreRevisionV1Service {
     acceleration: crate::grpc::server::RevisionListAcceleration,
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
+    branch_list_concurrency: NonZeroUsize,
+    branch_list_reads: Arc<BranchListReads>,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
 }
@@ -86,6 +94,7 @@ impl LoreRevisionV1Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        local_tier: Option<Arc<dyn lore_storage::ImmutableStore>>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         notification: Arc<dyn NotificationSender>,
         hook_dispatcher: Arc<HookDispatcher>,
@@ -94,6 +103,9 @@ impl LoreRevisionV1Service {
         acceleration: crate::grpc::server::RevisionListAcceleration,
         forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
         rpc_timeout: Duration,
+        branch_list_concurrency: NonZeroUsize,
+        branch_list_reads: Arc<BranchListReads>,
+        max_fragment_lookups_in_flight: NonZeroUsize,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider;
         let seconds_in_one_day = 86400f64;
@@ -118,6 +130,7 @@ impl LoreRevisionV1Service {
         };
         Self {
             immutable_store,
+            local_tier,
             mutable_store,
             notification,
             hook_dispatcher,
@@ -126,6 +139,9 @@ impl LoreRevisionV1Service {
             acceleration,
             forwarded_requests,
             rpc_timeout,
+            branch_list_concurrency,
+            branch_list_reads,
+            max_fragment_lookups_in_flight,
             instrument_provider,
             revision_list_instruments,
         }
@@ -221,6 +237,8 @@ impl RevisionService for LoreRevisionV1Service {
             self.immutable_store.clone(),
             self.mutable_store.clone(),
             &self.forwarded_requests,
+            self.branch_list_concurrency,
+            &self.branch_list_reads,
         )
         .await
     }
@@ -235,11 +253,13 @@ impl RevisionService for LoreRevisionV1Service {
                 request,
                 self.repository_authorizer.clone(),
                 self.immutable_store.clone(),
+                self.local_tier.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
                 &self.hook_dispatcher,
                 self.history_step_size,
                 self.acceleration,
+                self.max_fragment_lookups_in_flight,
                 &self.instrument_provider,
             ),
         )

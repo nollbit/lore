@@ -23,6 +23,13 @@ impl EnvironmentConfig {
         self.config.as_ref().and_then(|c| c.max_query_batch)
     }
 
+    /// The most resources the server takes in one lock, unlock or status request.
+    ///
+    /// `None` when the server advertises no limit.
+    pub fn max_lock_batch(&self) -> Option<usize> {
+        self.config.as_ref().and_then(|c| c.max_lock_batch)
+    }
+
     /// The compression mode the server states it prefers, as the number it sent. The codec that
     /// number names is `lore_storage::CompressionMode`, which this crate does not depend on.
     pub fn compression_mode(&self) -> Option<u32> {
@@ -109,7 +116,7 @@ pub struct Oidc {
     pub issuer: String,
     /// The public client ID presented to the provider.
     pub client_id: String,
-    /// Default scopes to request at login. Empty leaves the choice to the client.
+    /// Default scopes to request at an interactive (device) login. Empty leaves the choice to the client.
     pub scopes: Vec<String>,
     /// Whether a client takes the OIDC path by default rather than `auth_url`.
     pub preferred: bool,
@@ -119,6 +126,8 @@ pub struct Oidc {
     pub scope_template: Option<String>,
     /// The issuer of the RFC 8693 token-exchange endpoint that mints partition-scoped tokens.
     pub token_exchange_issuer: Option<String>,
+    /// Scopes to request with the client credentials grant. Empty requests none.
+    pub client_credentials_scopes: Vec<String>,
 }
 
 /// A compression mode as it arrives from a server, held as the number it was sent as: the codec
@@ -142,6 +151,7 @@ impl ServerCompressionMode {
 pub struct EnvironmentServerConfig {
     pub max_query_batch: Option<usize>,
     pub compression_mode: Option<ServerCompressionMode>,
+    pub max_lock_batch: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,20 +169,38 @@ pub struct BranchPushResponse {
     pub message: Option<String>,
 }
 
-pub struct BranchQueryResponse {
-    /// Branch ID
+/// A branch as Lore Server records it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchRecord {
+    /// Branch identifier.
     pub id: BranchId,
-    /// Latest revision
+    /// Branch name.
+    pub name: String,
+    /// Category the branch belongs to.
+    pub category: String,
+    /// Identity that created the branch.
+    pub creator: String,
+    /// Creation time, in milliseconds since the Unix epoch.
+    pub created: u64,
+    /// Latest revision on the branch.
     pub latest: Hash,
-    /// Metadata hash
+    /// Hash of the branch's metadata blob.
     pub metadata: Hash,
-    /// Whether the branch has been deleted (name->id mapping removed)
+    /// Whether the branch is archived: the record remains, and its name no longer maps to it.
     pub deleted: bool,
+    /// Branch points the branch is built on, from its parent's to the root's.
+    pub stack: Vec<BranchPoint>,
+    /// Scope the branch's metadata records. `None` where it records none, and from a server that
+    /// doesn't send it.
+    pub scope: Option<ScopeId>,
 }
+
+/// The answer to a branch query: the branch's record.
+pub type BranchQueryResponse = BranchRecord;
 
 pub struct BranchListResponse {
     /// Branch list
-    pub list: Vec<BranchMetadata>,
+    pub list: Vec<BranchRecord>,
 }
 
 pub struct RevisionListResponse {
@@ -241,6 +269,14 @@ pub struct MetadataSetResult {
     pub current_hash: Hash,
 }
 
+/// The scope a scope lookup names: by its ID, which answers an archived scope too, or by its name,
+/// which answers a live scope only.
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeQuery<'a> {
+    Id(ScopeId),
+    Name(&'a str),
+}
+
 // ---------------------------------------------------------------------------
 // Authentication types
 // ---------------------------------------------------------------------------
@@ -292,12 +328,18 @@ pub struct AuthenticationToken {
     pub user_name: String,
     /// Expiry as milliseconds since UNIX epoch.
     pub expires_ms: u64,
+    /// Remaining lifetime reported by the issuer at receipt (`expires_in`), in milliseconds,
+    /// when the protocol reports one.
+    pub lifetime_ms: Option<u64>,
     /// Root domains this token is valid for.
     pub acceptable_root_domains: Vec<String>,
     /// One-time-use refresh token for obtaining a new authentication token
     /// without re-authenticating. `None` if the auth backend does not support
     /// refresh. Consumed on use -- the next refresh returns a new one.
     pub refresh_token: Option<String>,
+    /// When `refresh_token` stops working, in milliseconds since the UNIX epoch. 0
+    /// if there is no refresh token, or if the provider did not give a deadline.
+    pub refresh_expires_ms: u64,
     /// The scope the backend granted, space-delimited as RFC 6749 §3.3 has
     /// it. `None` when the backend reports no scope.
     pub scope: Option<String>,
@@ -305,7 +347,7 @@ pub struct AuthenticationToken {
 
 /// Authorization token scoped to a specific resource.
 ///
-/// Returned from `exchange_for_repository` or `exchange_for_custom_resource`.
+/// Returned from `exchange_for_repository` or `exchange_for_custom_resources`.
 /// Shorter-lived than the authentication token and re-obtained via exchange
 /// when expired.
 #[derive(Clone, Debug)]
@@ -314,6 +356,9 @@ pub struct AuthorizationToken {
     pub token: String,
     /// Expiry as milliseconds since UNIX epoch.
     pub expires_ms: u64,
+    /// Remaining lifetime reported by the issuer at receipt (`expires_in`), in milliseconds,
+    /// when the protocol reports one.
+    pub lifetime_ms: Option<u64>,
     /// Root domains this token is valid for.
     pub acceptable_root_domains: Vec<String>,
 }

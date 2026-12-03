@@ -49,6 +49,8 @@ use lore::revision;
 use lore::revision::LoreRevisionFindArgs;
 use parking_lot::Mutex;
 
+use super::file::FileDiffPatchArgs;
+use super::file::print_file_diff;
 use super::file::print_metadata;
 use super::file::user_ids_from_metadata;
 use crate::cli::EventCallbackExt;
@@ -205,7 +207,8 @@ pub struct RevisionSyncArgs {
     #[clap(long, action, conflicts_with = "forward_changes")]
     reset: bool,
 
-    /// Root files for dependency-based selective sync (only sync changes for these files and their dependencies)
+    /// Root files for dependency-based selective sync (only sync changes for these files and their dependencies, and
+    /// the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't commit after merging, reverting or cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything in it
     #[clap(long = "root-file", value_name = "path")]
     root_files: Vec<String>,
 
@@ -254,6 +257,9 @@ pub struct RevisionDiffArgs {
     /// Path to a targets file
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Subcommand)]
@@ -620,7 +626,7 @@ pub fn handle_revision_history(globals: LoreGlobalArgs, args: &RevisionHistoryAr
                 )
                 .unwrap_or_default()
             } else {
-                message.lines().next().map(String::from).unwrap_or_default()
+                message.lines().next().map_or_default(String::from)
             };
 
             println!("{revision_number} {message}");
@@ -1364,12 +1370,15 @@ fn revision_info_display(revision: &LoreRevisionSyncRevisionEventData) -> String
     )
 }
 
-fn print_sync_remote_warning(remote_available: u8, remote_authorized: u8) {
+fn print_sync_remote_warning(
+    remote_available: u8,
+    remote_authorized: u8,
+    remote_unauthenticated: u8,
+) {
     if remote_available != 0 && remote_authorized == 0 {
-        println!(
-            "{}Remote reachable but could not read remote revision (not authorized or unavailable), synchronizing against local history only{}",
-            LogStyles::WARNING,
-            anstyle::Reset,
+        util::print_remote_unread(
+            remote_unauthenticated != 0,
+            ", synchronizing against local history only",
         );
     }
 }
@@ -1377,7 +1386,11 @@ fn print_sync_remote_warning(remote_available: u8, remote_authorized: u8) {
 pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: bool) {
     match event {
         LoreEvent::RevisionSyncTarget(data) if data.source_revision == data.target_revision => {
-            print_sync_remote_warning(data.remote_available, data.remote_authorized);
+            print_sync_remote_warning(
+                data.remote_available,
+                data.remote_authorized,
+                data.remote_unauthenticated,
+            );
             if data.is_latest != 0 {
                 println!(
                     "Already on branch {} latest revision {} -> {}",
@@ -1391,7 +1404,11 @@ pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: b
             }
         }
         LoreEvent::RevisionSyncTarget(data) => {
-            print_sync_remote_warning(data.remote_available, data.remote_authorized);
+            print_sync_remote_warning(
+                data.remote_available,
+                data.remote_authorized,
+                data.remote_unauthenticated,
+            );
             if !data.remote.is_empty() {
                 println!("Sync from remote {}", data.remote);
             }
@@ -1543,6 +1560,10 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
         revision_source: LoreString::from(&args.source),
         revision_target: LoreString::from(&args.target),
         paths,
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
 
     let _pager = Pager::new();
@@ -1571,6 +1592,12 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
                     );
                 }
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1911,7 +1938,7 @@ fn handle_revision_cherry_pick_resolve_impl(
 
                 count_atomic.fetch_add(1, Ordering::Relaxed);
             }
-            LoreEvent::Complete(_) => {
+            LoreEvent::Complete(data) if data.status == 0 => {
                 let count = count_atomic.load(Ordering::Relaxed);
                 if count == 0 {
                     println!("No conflicts resolved");
@@ -2193,7 +2220,7 @@ fn handle_revision_revert_resolve_impl(
 
                 count_atomic.fetch_add(1, Ordering::Relaxed);
             }
-            LoreEvent::Complete(_) => {
+            LoreEvent::Complete(data) if data.status == 0 => {
                 let count = count_atomic.load(Ordering::Relaxed);
                 if count == 0 {
                     println!("No conflicts resolved");

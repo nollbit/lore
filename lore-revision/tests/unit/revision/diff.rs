@@ -10,6 +10,7 @@ use lore_revision::link;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::diff::*;
 use lore_revision::state::State;
+use lore_revision::state::allow_all_repositories;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
@@ -74,15 +75,28 @@ fn any_matching_requested_path_puts_the_link_in_scope() {
 }
 
 /// The changes are sent by reference, so sending them holds no change beside the node reads.
-#[test]
-fn sending_the_changes_holds_no_change() {
-    let send = send_file_changes(Vec::new());
+#[tokio::test]
+async fn sending_the_changes_holds_no_change() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let state = State::new();
 
-    assert!(
-        size_of_val(&send) < size_of::<NodeChange>(),
-        "sending the changes holds {} bytes",
-        size_of_val(&send)
-    );
+            let send = send_file_changes(&repository, &state, &state, Vec::new(), &NoPatch);
+
+            assert!(
+                size_of_val(&send) < size_of::<NodeChange>(),
+                "sending the changes holds {} bytes",
+                size_of_val(&send)
+            );
+        })
+        .await;
 }
 
 /// The changes are sent after the link pins are diffed, so the diff holds no change beside
@@ -96,6 +110,7 @@ async fn the_link_pin_diff_is_held_without_a_change() {
             let repository = Arc::new(RepositoryContext::new_null_context(
                 immutable_store,
                 mutable_store,
+                allow_all_repositories(),
             ));
             let state = State::new();
 

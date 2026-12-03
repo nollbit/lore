@@ -29,7 +29,7 @@ use tracing::debug;
 use tracing::info_span;
 
 use crate::auth::jwt::AuthorizationToken;
-use crate::auth::jwt::JwtVerifier;
+use crate::auth::jwt::TokenVerification;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::correlation::CorrelationId;
@@ -57,7 +57,6 @@ use crate::telemetry::Transport;
 /// between v0 (`LoreStorageService`) and v4 (`StorageServiceV4`); the caller
 /// passes its `StorageProtocol` so v0 and v4 are distinguishable in traces via
 /// the `protocol` attribute.
-#[lore_macro::test_pub]
 pub(crate) fn build_storage_protocol_request_span(
     cmd: QuicOpCode,
     protocol: StorageProtocol,
@@ -469,7 +468,7 @@ pub fn is_internal_error(error: &MessageHandleError) -> bool {
 }
 
 pub struct StorageService {
-    jwt_verifier: Arc<Option<JwtVerifier>>,
+    token_verification: Arc<TokenVerification>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     immutable_store: Arc<dyn ImmutableStore>,
     local_store: Arc<dyn ImmutableStore>,
@@ -478,14 +477,14 @@ pub struct StorageService {
 
 impl StorageService {
     pub fn new(
-        jwt_verifier: Arc<Option<JwtVerifier>>,
+        token_verification: Arc<TokenVerification>,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         immutable_store: Arc<dyn ImmutableStore>,
         local_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
     ) -> Self {
         Self {
-            jwt_verifier,
+            token_verification,
             repository_authorizer,
             immutable_store,
             local_store,
@@ -517,7 +516,7 @@ impl QuicService for StorageService {
         context: Arc<AttributeMap>,
         request: Self::ParsedRequestType,
     ) -> Result<Vec<Bytes>, Self::RequestHandlerError> {
-        if self.jwt_verifier.is_some()
+        if self.token_verification.verifier().is_some()
             && !matches!(
                 &request,
                 ParsedStorageRequest::Connect(_) | ParsedStorageRequest::Correlate(_)
@@ -557,7 +556,9 @@ impl QuicService for StorageService {
             }
         }
         if let Some(action) = request.required_action()
-            && connection_permits(&context, self.repository_authorizer.as_ref(), action).await
+            && connection_permits(&context, self.repository_authorizer.as_ref(), action)
+                .await
+                .map_err(MessageHandleError::from_authorization)?
                 == Some(false)
         {
             return Err(MessageHandleError::AuthorizationFailure(
@@ -569,7 +570,7 @@ impl QuicService for StorageService {
                 request
                     .handle_auth(
                         context,
-                        self.jwt_verifier.clone(),
+                        self.token_verification.clone(),
                         self.repository_authorizer.clone(),
                     )
                     .await
@@ -583,10 +584,10 @@ impl QuicService for StorageService {
             }
             ParsedStorageRequest::Verify(verify) => {
                 verify
-                    .handle(
+                    .handle_with(
                         context,
                         self.local_store.clone(),
-                        self.repository_authorizer.clone(),
+                        self.immutable_store.clone(),
                     )
                     .await
             }

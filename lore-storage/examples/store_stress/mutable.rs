@@ -15,12 +15,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use lore_storage::FlushOptions;
 use lore_storage::Hash;
 use lore_storage::KeyType;
 use lore_storage::LocalImmutableStore;
 use lore_storage::LocalMutableStore;
 use lore_storage::MutableStore;
 use lore_storage::Partition;
+use lore_storage::ReadConsistency;
 use lore_storage::StoreError;
 use parking_lot::Mutex;
 
@@ -122,7 +124,7 @@ impl Read {
 pub async fn list(store: &Arc<dyn MutableStore>) -> Result<Vec<(Hash, Hash)>, String> {
     let mut listed = store
         .clone()
-        .list(partition(), KEY_TYPE)
+        .list(partition(), KEY_TYPE, ReadConsistency::Strong)
         .await
         .map_err(|err| err.to_string())?
         .channel();
@@ -231,7 +233,7 @@ pub async fn probe(context: &Context<'_>, strong: bool, failures: &mut Vec<Strin
         }
     };
     let id = context.journal.flush_start(Store::Mutable, false, strong);
-    let flushed = context.store.clone().flush(false).await;
+    let flushed = context.store.clone().flush(FlushOptions::default()).await;
     context
         .journal
         .flush_end(Store::Mutable, id, flushed.is_ok());

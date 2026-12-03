@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::auth::LoreAuthPendingEventData;
 use crate::auth::LoreAuthUrlEventData;
+use crate::auth::userinfo::token_session_valid;
 use crate::errors::AddressNotFound;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
@@ -39,10 +40,9 @@ use crate::errors::Oversized;
 use crate::errors::SlowDown;
 use crate::errors::TokenNotFound;
 use crate::event;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_info;
 
 #[error_set]
 pub enum LoginError {
@@ -59,22 +59,6 @@ pub enum LoginError {
     TokenNotFound,
 }
 
-impl EventError for LoginError {
-    fn translated(&self) -> LoreError {
-        match self {
-            LoginError::Disconnected(_) => LoreError::Connection,
-            LoginError::SlowDown(_) => LoreError::SlowDown,
-            LoginError::Oversized(_) => LoreError::Oversized,
-            LoginError::NotFound(_) => LoreError::NotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 #[error_set]
 pub enum InteractiveLoginError {
     Disconnected,
@@ -88,22 +72,6 @@ pub enum InteractiveLoginError {
     NotSupported,
     Oversized,
     TokenNotFound,
-}
-
-impl EventError for InteractiveLoginError {
-    fn translated(&self) -> LoreError {
-        match self {
-            InteractiveLoginError::Disconnected(_) => LoreError::Connection,
-            InteractiveLoginError::SlowDown(_) => LoreError::SlowDown,
-            InteractiveLoginError::Oversized(_) => LoreError::Oversized,
-            InteractiveLoginError::NotFound(_) => LoreError::NotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn select_auth_path(environment: &EnvironmentConfig) -> Result<Selected, ProtocolError> {
@@ -177,13 +145,15 @@ async fn store_authentication(
     .forward::<LoginError>("verifying JWT usage for remote")?;
 
     if !execution_context().globals().dry_run() {
-        token_store::store_user_token_and_refresh_token(
+        token_store::store_user_token_and_refresh_token_with_receipt(
             auth_url,
             user_info.id.as_str(),
             &authn.token,
             decoded_token.claims.acceptable_root_domains(),
             authn.refresh_token.as_deref(),
+            authn.refresh_expires_ms,
             authn.scope.as_deref(),
+            token_store::TokenReceipt::now(authn.lifetime_ms),
         )
         .await
         .forward::<LoginError>("storing user token")?;
@@ -209,6 +179,12 @@ async fn resolve_auth_endpoint(
         return Ok((endpoint, parsed));
     }
 
+    remote_auth_endpoint(remote_url).await
+}
+
+/// The auth endpoint the server at `remote_url` advertises, and the parsed `remote_url`. Read
+/// from the server's environment without authenticating, so it resolves with no usable token.
+pub async fn remote_auth_endpoint(remote_url: &str) -> Result<(AuthEndpoint, Url), LoginError> {
     let (parsed_remote, protocol) =
         lore_transport::parse(remote_url).forward::<LoginError>("parsing remote URL")?;
 
@@ -246,13 +222,17 @@ pub(crate) async fn with_token(
 
         if let Some(user_info) = lore_credential::user_info_from_token(token.to_string()) {
             if !execution_context().globals().dry_run() {
-                token_store::store_user_token_and_refresh_token(
+                // Externally supplied tokens may already be aged, so omit receipt metadata and
+                // fall back to the token's `exp` claim.
+                token_store::store_user_token_and_refresh_token_with_receipt(
                     auth_url.as_str(),
                     user_info.id.as_str(),
                     token,
                     decoded_token.claims.acceptable_root_domains(),
                     None,
+                    0,
                     None,
+                    token_store::TokenReceipt::default(),
                 )
                 .await
                 .forward::<LoginError>("storing user token")?;
@@ -329,9 +309,14 @@ pub fn with_client_credentials_boxed<'a>(
 ///
 /// The received token is validated against the remote's domain before being
 /// stored in the encrypted token store.
+///
+/// With `reuse_session`, a stored login whose session is still valid is
+/// returned instead, and no auth session is started. The login is the call's
+/// identity, or else the first identity stored for the auth endpoint.
 pub async fn interactive(
     remote_url: &str,
     no_browser: bool,
+    reuse_session: bool,
 ) -> Result<UserInfo, InteractiveLoginError> {
     lore_debug!("Interactive login with remote {remote_url}");
 
@@ -358,6 +343,15 @@ pub async fn interactive(
     } = select_auth_path(&environment)
         .forward::<InteractiveLoginError>("selecting the authentication path")?;
     lore_debug!("Login over the {path:?} path");
+
+    if reuse_session
+        && let Some(user_info) =
+            valid_stored_login(&auth_url, domain_from_url_or_url(&remote_url)).await
+    {
+        lore_info!("Already logged in as {}", user_info.id);
+        return Ok(user_info);
+    }
+
     let correlation_id = correlation_id();
 
     lore_debug!("Login on web with auth {auth_url} no_browser {no_browser}");
@@ -415,13 +409,15 @@ pub async fn interactive(
 
     lore_debug!("Auth successful");
     if !execution_context().globals().dry_run() {
-        token_store::store_user_token_and_refresh_token(
+        token_store::store_user_token_and_refresh_token_with_receipt(
             auth_url.as_str(),
             authn.user_id.as_str(),
             authn.token.as_str(),
             decoded_token.claims.acceptable_root_domains(),
             authn.refresh_token.as_deref(),
+            authn.refresh_expires_ms,
             authn.scope.as_deref(),
+            token_store::TokenReceipt::now(authn.lifetime_ms),
         )
         .await
         .forward::<InteractiveLoginError>("storing user token")?;
@@ -445,6 +441,31 @@ pub async fn interactive(
     }
 
     Ok(user_info)
+}
+
+/// The stored login for the call's identity at `auth_url`, or else for the
+/// first identity stored there, if its session is valid and its token may be
+/// sent to `remote_domain`.
+#[lore_macro::test_pub]
+async fn valid_stored_login(auth_url: &str, remote_domain: String) -> Option<UserInfo> {
+    let identity = match execution_context().globals().identity() {
+        Some(identity) => identity.to_string(),
+        None => token_store::load_identities(auth_url)
+            .await
+            .ok()?
+            .into_iter()
+            .next()?,
+    };
+    let user_info = lore_credential::user_info(
+        auth_url,
+        &identity,
+        token_store::tokens_only_for_recipient_domain(remote_domain),
+        "",
+        "",
+    )
+    .await?;
+    let refresh_expires = token_store::load_refresh_expires(auth_url, &identity).await;
+    token_session_valid(&user_info, refresh_expires).then_some(user_info)
 }
 
 /// Polls `session` until the user approves it, at the cadence the session

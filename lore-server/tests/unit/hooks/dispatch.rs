@@ -674,14 +674,8 @@ async fn test_dispatch_pre_hook_timeout_shortens_default() {
 
 #[tokio::test]
 async fn test_dispatch_pre_panic_isolation() {
-    // Temporarily set a silent panic hook to suppress the custom panic output
-    // from urc-core's execution_initialize(). The panic is still caught by
-    // catch_unwind, but we don't want it printing to stderr during tests.
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {
-        // Intentionally silent - this test verifies panic isolation
-    }));
-
+    // The panic hook is the process's, shared by the tests running beside this one, so the hook's
+    // panic prints.
     let hooks: Vec<(String, Box<dyn Hook>)> = vec![(
         "panic".to_string(),
         Box::new(PanicPreHook::new("panic", &[HookPoint::BranchPush])),
@@ -697,9 +691,6 @@ async fn test_dispatch_pre_panic_isolation() {
         )
         .await;
 
-    // Restore previous panic hook before assertions (so assertion failures are visible)
-    std::panic::set_hook(prev_hook);
-
     match result.unwrap_err() {
         HookError::Panic { hook_name, message } => {
             assert_eq!(hook_name, "panic");
@@ -711,10 +702,6 @@ async fn test_dispatch_pre_panic_isolation() {
 
 #[tokio::test]
 async fn test_dispatch_pre_panic_does_not_affect_other_hooks() {
-    // Temporarily set a silent panic hook to suppress the custom panic output
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-
     let counter = Arc::new(AtomicUsize::new(0));
 
     let hooks: Vec<(String, Box<dyn Hook>)> = vec![
@@ -740,9 +727,6 @@ async fn test_dispatch_pre_panic_does_not_affect_other_hooks() {
             dispatcher.dispatch_pre(HookPoint::BranchPush, &ctx),
         )
         .await;
-
-    // Restore previous panic hook before assertions
-    std::panic::set_hook(prev_hook);
 
     assert!(result.is_err());
 
@@ -911,10 +895,6 @@ async fn test_spawn_post_wrong_hook_point() {
 
 #[tokio::test]
 async fn test_spawn_post_panic_isolation() {
-    // Temporarily set a silent panic hook to suppress the custom panic output
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-
     LORE_CONTEXT
         .scope(test_execution_context(), async {
             let post_count = Arc::new(AtomicUsize::new(0));
@@ -939,9 +919,6 @@ async fn test_spawn_post_panic_isolation() {
             dispatcher.spawn_post(HookPoint::BranchPush, ctx);
 
             tokio::time::sleep(Duration::from_millis(50)).await;
-
-            // Restore previous panic hook before assertions
-            std::panic::set_hook(prev_hook);
 
             assert_eq!(post_count.load(Ordering::SeqCst), 1);
         })
@@ -1274,4 +1251,53 @@ fn test_dispatch_response_wrong_hook_point() {
 
     let response = dispatcher.dispatch_response(HookPoint::BranchPush, &ctx);
     assert!(response.message.is_none());
+}
+
+mod spawn_post {
+    use super::*;
+
+    /// A hook whose post-handler sends whether the call it runs under has been cancelled.
+    struct CancellationReportingHook {
+        observed: tokio::sync::mpsc::UnboundedSender<bool>,
+    }
+
+    #[async_trait]
+    impl Hook for CancellationReportingHook {
+        fn name(&self) -> &'static str {
+            "cancellation-reporting"
+        }
+
+        fn hook_points(&self) -> &'static [HookPoint] {
+            &[HookPoint::BranchPush]
+        }
+
+        async fn post_handler(&self, _ctx: &HookContext) -> Result<(), HookError> {
+            let cancelled = lore_revision::runtime::check_cancelled().is_err();
+            let _ = self.observed.send(cancelled);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_post_hook_is_not_cancelled_with_its_request() {
+        let cancellation = lore_revision::runtime::Cancellation::new();
+        cancellation.cancel();
+        let request = lore_server::util::core_hop::with_request_cancellation(cancellation, async {
+            test_execution_context()
+        })
+        .await;
+        let (observed, mut cancelled) = tokio::sync::mpsc::unbounded_channel();
+
+        LORE_CONTEXT
+            .scope(request, async {
+                let hooks: Vec<(String, Box<dyn Hook>)> = vec![(
+                    "cancellation-reporting".to_string(),
+                    Box::new(CancellationReportingHook { observed }),
+                )];
+                test_dispatcher(hooks).spawn_post(HookPoint::BranchPush, create_test_context());
+            })
+            .await;
+
+        assert_eq!(cancelled.recv().await, Some(false));
+    }
 }

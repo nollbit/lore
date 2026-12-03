@@ -7,48 +7,33 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use lore_base::error::Disconnected;
+use lore_base::error::NotAuthenticated;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
+use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_revision::immutable::*;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RemoteState;
-use lore_revision::repository::RepositoryContext;
+use lore_revision::test_util::context_built;
+use lore_revision::test_util::context_with_state;
 use lore_storage::options::ReadOptions;
 use lore_storage::options::WriteOptions;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 
-/// A context carrying the given remote state, on in-memory stores so
-/// everything but the remote is valid.
-pub(super) async fn context_with_state(state: RemoteState) -> Arc<RepositoryContext> {
-    let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
-        .await
-        .expect("in-memory stores should be creatable");
-    Arc::new(RepositoryContext::new_with_state(
-        None,
-        immutable,
-        mutable,
-        lore_revision::lore::RepositoryId::default(),
-        lore_revision::instance::InstanceId::default(),
-        state,
-        Arc::default(),
-        None,
-    ))
-}
-
 /// Build and run the future `body` returns under an execution context, which is where the
 /// correlation id a session is attributed to comes from. The future is built inside the
 /// context, as a wrapper resolves its session when built.
-pub(super) async fn under_execution_context<F: Future>(body: impl FnOnce() -> F) -> F::Output {
+pub(crate) async fn under_execution_context<F: Future>(body: impl FnOnce() -> F) -> F::Output {
     under_globals(LoreGlobalArgs::default(), body).await
 }
 
 /// [`under_execution_context`] with the command's `globals`.
-pub(super) async fn under_globals<F: Future>(
+pub(crate) async fn under_globals<F: Future>(
     globals: LoreGlobalArgs,
     body: impl FnOnce() -> F,
 ) -> F::Output {
@@ -98,6 +83,35 @@ pub(super) fn counting_session(resolutions: Arc<AtomicUsize>) -> Arc<StorageSess
     }))
 }
 
+/// A session whose start the remote refuses with `refusal`, so every request on it fails with it.
+pub(crate) fn refusing_session(refusal: ProtocolError) -> Arc<StorageSession> {
+    Arc::new(StorageSession::pending(move || {
+        let refusal = refusal.clone();
+        async move { Err(refusal) }
+    }))
+}
+
+/// A fragment upload the remote refuses fails with the refusal.
+#[tokio::test]
+async fn an_upload_the_remote_refuses_fails_with_the_refusal() {
+    let session = refusing_session(ProtocolError::from(NotAuthenticated));
+
+    let stored = under_execution_context(|| {
+        store_raw_remote_retry(
+            session,
+            absent_address(),
+            Fragment::default(),
+            Some(Bytes::from_static(b"payload")),
+        )
+    })
+    .await;
+
+    assert!(
+        stored.as_ref().is_err_and(|err| err.is_not_authenticated()),
+        "got {stored:?}"
+    );
+}
+
 /// What a read or write ends up using comes from the pool the context holds, one session of
 /// it per operation, so a command's reads spread over every connection the pool spans. This
 /// context's connect has failed, so reaching the pool at all is proof the session was not
@@ -130,6 +144,39 @@ async fn a_pooled_session_takes_turns_over_the_pool_the_context_holds() {
         ),
         (1, 1),
         "each session of the pool is reached and resolved once"
+    );
+}
+
+/// A query of the remote reads through the pool the context holds. This context's connect has
+/// failed, so reaching the pool at all is proof the query did not look its session up through the
+/// connection.
+#[tokio::test]
+async fn a_remote_query_reads_through_the_pool_the_context_holds() {
+    let context = context_with_state(RemoteState::Failed(ProtocolError::from(Disconnected))).await;
+    let resolutions = Arc::new(AtomicUsize::new(0));
+    context.set_session_pool(&Arc::new(lore_transport::SessionPool::new(
+        Arc::from("correlation"),
+        vec![counting_session(resolutions.clone())],
+    )));
+
+    let globals = LoreGlobalArgs {
+        correlation_id: "correlation".into(),
+        ..LoreGlobalArgs::default()
+    };
+    let _ = under_globals(globals, || {
+        lore_revision::repository::store::immutable_query(
+            context.clone(),
+            absent_address().to_string(),
+            false,
+            false,
+        )
+    })
+    .await;
+
+    assert_eq!(
+        resolutions.load(Ordering::Relaxed),
+        1,
+        "the query reached no session of the pool the context holds"
     );
 }
 
@@ -243,6 +290,36 @@ async fn reads_trust_the_remote_where_the_globals_do() {
     })
     .await;
     assert!(!untrusting.trust_remote && trusting.trust_remote);
+}
+
+/// The revision layer's reads do not mark the files they write sparse: a revision's files hold no
+/// holes.
+#[tokio::test]
+async fn reads_write_files_that_are_not_sparse() {
+    let context = context_with_state(RemoteState::Offline).await;
+    let options =
+        under_execution_context(|| async { read_options_from_repository(&context) }).await;
+    assert!(!options.sparse_write);
+}
+
+/// A context that says whether to trust the remote is read as it says, whatever the globals say.
+#[tokio::test]
+async fn reads_trust_the_remote_as_the_context_says_over_the_globals() {
+    for trust in [false, true] {
+        let context = context_built(RemoteState::Offline, |context| {
+            context.with_remote_trust(trust)
+        })
+        .await;
+        let globals = LoreGlobalArgs {
+            trust_remote: u8::from(!trust),
+            ..LoreGlobalArgs::default()
+        };
+
+        let options =
+            under_globals(globals, || async { read_options_from_repository(&context) }).await;
+
+        assert_eq!(options.trust_remote, trust);
+    }
 }
 
 /// Repository calls under one correlation id share the session pool the connection pins for

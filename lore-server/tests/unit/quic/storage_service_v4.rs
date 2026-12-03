@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use lore_server::auth::jwt::TokenVerification;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::VerifiedToken;
 use lore_server::protocol::attribute_map::AttributeMap;
 use lore_server::protocol::storage::messages::MessageHandleError;
 use lore_server::protocol::storage::session::MAX_CONCURRENT_SESSIONS;
+use lore_server::protocol::storage::session::SessionMap;
 use lore_server::quic::QuicService;
 use lore_server::quic::storage_service_v4::*;
 use lore_telemetry::user_agent_filter::UserAgentFilter;
@@ -26,12 +28,13 @@ fn make_service(
     mutable_store: Arc<dyn lore_storage::MutableStore>,
 ) -> StorageServiceV4 {
     StorageServiceV4::new(
-        Arc::new(None),
+        Arc::new(TokenVerification::Ignore),
         Arc::new(lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer),
         immutable_store.clone(),
         immutable_store.clone(),
         mutable_store,
         Arc::new(UserAgentFilter::default()),
+        SessionMap::default(),
     )
 }
 
@@ -237,6 +240,7 @@ mod authorized_session {
             jwt_issuer: None,
             jwt_audience: Some(vec![TEST_AUDIENCE.to_string()]),
             jwt_typ: None,
+            exchange_issuer: None,
         }
     }
 
@@ -276,14 +280,15 @@ mod authorized_session {
         let (immutable_store, mutable_store, _execution) =
             test_store_create().await.expect("Failed to create stores");
         StorageServiceV4::new(
-            Arc::new(Some(verifier())),
+            Arc::new(TokenVerification::Verify(verifier())),
             Arc::new(AuthClientAuthorizer::new(
-                "https://auth.invalid".to_string(),
+                crate::util::test_support::auth_channel("https://auth.invalid"),
             )),
             immutable_store.clone(),
             immutable_store,
             mutable_store,
             Arc::new(UserAgentFilter::default()),
+            SessionMap::default(),
         )
     }
 
@@ -321,11 +326,13 @@ mod authorized_session {
             session
                 .permits(&*service.repository_authorizer, Action::Migrate)
                 .await
+                .unwrap()
         );
         assert!(
             !session
                 .permits(&*service.repository_authorizer, Action::Obliterate)
                 .await
+                .unwrap()
         );
     }
 
@@ -509,7 +516,7 @@ mod authorized_session {
         let (immutable_store, mutable_store, _execution) =
             test_store_create().await.expect("Failed to create stores");
         let service = StorageServiceV4::new(
-            Arc::new(Some(verifier())),
+            Arc::new(TokenVerification::Verify(verifier())),
             Arc::new(CountingAuthorizer {
                 watched: repo_a,
                 source_checks: source_checks.clone(),
@@ -518,6 +525,7 @@ mod authorized_session {
             immutable_store,
             mutable_store,
             Arc::new(UserAgentFilter::default()),
+            SessionMap::default(),
         );
 
         let token = signed_token(&[&format!("urc-{repo_b}")], &["read", "write"]);
@@ -547,6 +555,50 @@ mod authorized_session {
             .await
             .expect_err("a token granting another partition must be refused");
         assert!(matches!(err, MessageHandleError::AuthorizationFailure(_)));
+    }
+
+    /// A session start whose check failed is not refused as unauthorized: a
+    /// retryable failure answers `SlowDown`, which the client retries, and any
+    /// other `InternalError`.
+    #[tokio::test]
+    async fn failed_session_start_check_is_not_a_refusal() {
+        use crate::authnz::repository_authorizer::RefusingAuthorizer;
+
+        let repository = random::<lore_revision::lore::RepositoryId>();
+        let token = signed_token(&[&format!("urc-{repository}")], &["read"]);
+        for (refusal, expected) in [
+            (
+                tonic::Status::permission_denied("denied"),
+                "AuthorizationFailure",
+            ),
+            (
+                tonic::Status::resource_exhausted("rate limited"),
+                "SlowDown",
+            ),
+            (tonic::Status::internal("failed"), "InternalError"),
+        ] {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let service = StorageServiceV4::new(
+                Arc::new(TokenVerification::Verify(verifier())),
+                Arc::new(RefusingAuthorizer(refusal)),
+                immutable_store.clone(),
+                immutable_store,
+                mutable_store,
+                Arc::new(UserAgentFilter::default()),
+                SessionMap::default(),
+            );
+            let err = start_session(&service, repository, &token)
+                .await
+                .expect_err("a refused check must not start a session");
+            let matched = match err {
+                MessageHandleError::AuthorizationFailure(_) => "AuthorizationFailure",
+                MessageHandleError::SlowDown => "SlowDown",
+                MessageHandleError::InternalError => "InternalError",
+                _ => "other",
+            };
+            assert_eq!(matched, expected);
+        }
     }
 }
 
@@ -581,4 +633,53 @@ async fn session_start_without_a_verifier_stores_the_allow_all_grants() {
             ALLOW_ALL_ACTIONS.iter().map(ToString::to_string).collect()
         ))
     );
+}
+
+#[tokio::test]
+async fn session_start_trusting_unsigned_identity_names_the_caller_without_a_token() {
+    let (immutable_store, mutable_store, _execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let service = StorageServiceV4::new(
+        Arc::new(TokenVerification::TrustUnsigned),
+        Arc::new(lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer),
+        immutable_store.clone(),
+        immutable_store,
+        mutable_store,
+        Arc::new(UserAgentFilter::default()),
+        SessionMap::default(),
+    );
+    let start = |auth_token: Vec<u8>| {
+        service.run_request_handler(
+            AttributeMap::default().into(),
+            ParsedStorageRequestV4::AuthorizeStart {
+                repository: random(),
+                correlation_id: "corr".to_string(),
+                auth_token,
+            },
+        )
+    };
+
+    let token = lore_credential::unsigned_identity_token("alice").expect("encodes");
+    let response = start(token.into_bytes()).await.expect("session start");
+    let session_id = u32::from_le_bytes(response[0][..4].try_into().unwrap());
+    let session = service.session_map.get(session_id).unwrap();
+    assert_eq!(session.user_id, "alice");
+    assert!(session.token.is_none());
+    drop(session);
+
+    let response = start(vec![]).await.expect("a token is not required");
+    let session_id = u32::from_le_bytes(response[0][..4].try_into().unwrap());
+    assert!(
+        service
+            .session_map
+            .get(session_id)
+            .unwrap()
+            .user_id
+            .is_empty()
+    );
+
+    let error = start(b"not.a.jwt".to_vec())
+        .await
+        .expect_err("a malformed token is refused");
+    assert!(matches!(error, MessageHandleError::AuthorizationFailure(_)));
 }

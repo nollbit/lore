@@ -28,8 +28,10 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
 use crate::Address;
+use crate::FlushOptions;
 use crate::Hash;
 use crate::Partition;
+use crate::ReadConsistency;
 use crate::errors::AddressNotFound;
 use crate::immutable_store::ImmutableStore;
 use crate::immutable_store::StoreError;
@@ -73,6 +75,11 @@ pub struct MutableStoreSettings {
     /// Reuse the in-memory state across holds of the store's flock when its epoch is
     /// unchanged, rather than reloading at the first claim after a release. Default is `false`.
     pub reuse_state_across_holds: bool,
+    /// Most delayed group flushes in flight at once, or `None` for no cap. It limits only how
+    /// many groups write at once: delayed flushes run either way. A group past the cap waits for
+    /// its turn after its delay, in the order the groups became due. Explicit flushes are not
+    /// capped. The default is `None`.
+    pub max_parallel_background_flushes: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for MutableStoreSettings {
@@ -83,6 +90,7 @@ impl Default for MutableStoreSettings {
             fan_out_threshold: crate::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
             authoritative: false,
             reuse_state_across_holds: false,
+            max_parallel_background_flushes: None,
         }
     }
 }
@@ -345,6 +353,7 @@ pub struct LocalMutableStore {
     pub flush_delay_seconds: u64,
     pub needs_upgrade: AtomicBool,
     pub authoritative: bool,
+    background_flushes: crate::local::background_flush::BackgroundFlushes,
 
     /// This store's cross-process lock, or `None` for an in-memory store.
     ///
@@ -640,15 +649,14 @@ impl MutableStoreBucket {
         Ok(())
     }
 
-    /// Write the bucket to a temporary file renamed over `path`, so that a process stopped during
-    /// the write leaves the file it last wrote. With `sync_data`, the file is synced before the
-    /// rename and its directory after.
+    /// Write the bucket to `path` as `options` asks, see
+    /// [`crate::local::fan_out::write_bucket_file`].
     async fn serialize_files(
         bucket: OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>,
         group: Arc<MutableStoreGroup>,
         bucket_index: usize,
         path: PathBuf,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalMutableStoreError> {
         let mut failure_guard = SerializeFailureGuard::new(&group.dirty[bucket_index]);
 
@@ -689,35 +697,34 @@ impl MutableStoreBucket {
         let completion = crate::local::fan_out::write_share(&group.writes);
         #[cfg(feature = "test-util")]
         let completion = crate::test_util::park_store_write(completion).await;
-        lore_io::IoDriver::global()
-            .write_file_segments_atomic(
-                crate::local::fan_out::temporary_path(&path),
-                path,
-                &file_options,
-                segments,
-                sync_data,
-                completion,
-            )
-            .await
-            .internal("writing mutable store bucket")?;
+        crate::local::fan_out::write_bucket_file(
+            path,
+            &file_options,
+            segments,
+            options,
+            completion,
+        )
+        .await
+        .internal("writing mutable store bucket")?;
         failure_guard.success();
 
         Ok(())
     }
 
+    /// Writes bucket `bucket_index` of group `group_index` to its file under `path` when it is
+    /// flagged, and clears its flag. A bucket a removal emptied is written as a file of no entries,
+    /// over the file that holds what it removed.
+    ///
+    /// A flagged bucket must hold its whole content, as one read from its file, redistributed by
+    /// a fan-out or built by a migration does: the file written replaces the bucket's file.
     pub async fn serialize(
         bucket: OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>,
         group: Arc<MutableStoreGroup>,
         path: &Path,
         group_index: usize,
         bucket_index: usize,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalMutableStoreError> {
-        let count = bucket.entry.len();
-        if count == 0 {
-            return Ok(());
-        }
-
         // Ensure only one serialization/deserialization of this bucket is happening at any given time
         let _lock = bucket.serialize_lock.clone().lock_owned().await;
 
@@ -737,27 +744,27 @@ impl MutableStoreBucket {
 
         let path = format_bucket_path(path, group_index, bucket_index);
 
-        Self::serialize_files(bucket, group, bucket_index, path, sync_data).await
+        Self::serialize_files(bucket, group, bucket_index, path, options).await
     }
 
     /// Serialize the bucket to its `.new` twin during a fan-out commit. Differs from the regular
-    /// `serialize` path in two ways: (1) bypasses the `count == 0` early-exit and the
-    /// `dirty.swap(false) → skip-if-was-false` short-circuit, because every `[0..committed_level]`
-    /// bucket must be rewritten at the new layout to overwrite stale level-N files even if it's
-    /// empty post-redistribute; (2) always clears dirty after claiming ownership. The clear is
+    /// `serialize` path in two ways: (1) bypasses the `dirty.swap(false) → skip-if-was-false`
+    /// short-circuit, because every `[0..committed_level]` bucket must be rewritten at the new
+    /// layout to overwrite stale level-N files even if it's clean and empty post-redistribute;
+    /// (2) always clears dirty after claiming ownership. The clear is
     /// safe because the caller holds the bucket's read lock — no concurrent writer can set
     /// dirty=true while we hold it, so any post-release write will correctly re-set dirty and
     /// be picked up by the next flush, matching the regular `serialize` path's semantics.
     ///
     /// Reuses `serialize_files` internally, so the bucket goes to `index_<bb>.new.tmp` and is
-    /// renamed to `index_<bb>.new`.
+    /// renamed to `index_<bb>.new`, or with `options.fast_flush` goes to `index_<bb>.new` directly.
     pub async fn serialize_to_new(
         bucket: OwnedRwLockReadGuard<MutableStoreBucket, MutableStoreBucket>,
         group: Arc<MutableStoreGroup>,
         path: &Path,
         group_index: usize,
         bucket_index: usize,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalMutableStoreError> {
         let _lock = bucket.serialize_lock.clone().lock_owned().await;
 
@@ -771,9 +778,11 @@ impl MutableStoreBucket {
             PathBuf::from(p)
         };
 
-        Self::serialize_files(bucket, group, bucket_index, new_path, sync_data).await
+        Self::serialize_files(bucket, group, bucket_index, new_path, options).await
     }
 
+    /// Finds the entry of `key` in `partition`. Answers the value it holds, `true` and its sorted
+    /// slot, or zero, `false` and the sorted slot an entry for the key is inserted at.
     pub fn lookup(&self, partition: Partition, key: Hash) -> (Hash, bool, usize) {
         let count = self.entry.len();
         let mut start = 0;
@@ -862,7 +871,8 @@ impl MutableStoreBucket {
 
     /// Sends this bucket's keys of `key_type` under `partition`, or under every partition for the
     /// zero one, down `stream`, the bucket being bucket `bucket_index` of a group at
-    /// `active_buckets` buckets. Fails at the first key `stream` refuses.
+    /// `active_buckets` buckets. Fails at the first key `stream` refuses. An entry holding zero
+    /// isn't sent.
     ///
     /// The bucket holds the entries whose bucket byte, `data[1]`, falls in
     /// `[bucket_index * stride, (bucket_index + 1) * stride)`, where `stride = 256 /
@@ -884,7 +894,7 @@ impl MutableStoreBucket {
             if Key::key_type_from_hash(&entry.key) != key_type as u8 {
                 return Ok(false);
             }
-            if partition.is_zero() || entry.partition == partition {
+            if (partition.is_zero() || entry.partition == partition) && !entry.value.is_zero() {
                 stream.send((entry.key, entry.value))?;
             }
             Ok(true)
@@ -931,31 +941,64 @@ impl MutableStoreBucket {
         Ok(())
     }
 
-    pub fn test_inject(&mut self, partition: Partition, key: Hash, value: Hash) {
-        let (existing_value, match_made, insert_slot) = self.lookup(partition, key);
-
-        if match_made {
-            // Previous entry found
-            if existing_value == value {
-                return;
-            }
-            let entry_index = self.sorted_index[insert_slot] as usize;
-            self.entry[entry_index].value = value;
-        } else {
+    /// Sets the entry of `key` in `partition` to `value`, and removes it for a zero `value`, where
+    /// `looked_up` is what [`Self::lookup`] answered for the key. Answers whether the bucket
+    /// changed: an entry holding `value` already, and a zero `value` for a key with no entry,
+    /// leave it as it is. An entry holding zero is removed as any other is.
+    fn set(
+        &mut self,
+        partition: Partition,
+        key: Hash,
+        value: Hash,
+        looked_up: (Hash, bool, usize),
+    ) -> bool {
+        let (held, found, slot) = looked_up;
+        if !found {
             if value.is_zero() {
-                return;
+                return false;
             }
-
-            // inject new entry
             let count = self.entry.len();
-            self.sorted_index.insert(insert_slot, count as u32);
-
+            self.sorted_index.insert(slot, count as u32);
             self.entry.push(MutableStoreEntry {
                 key,
                 partition,
                 value,
             });
+            return true;
         }
+        if value.is_zero() {
+            self.remove_at(slot);
+            return true;
+        }
+        if held == value {
+            return false;
+        }
+        let entry_index = self.sorted_index[slot] as usize;
+        self.entry[entry_index].value = value;
+        true
+    }
+
+    /// Removes the entry at sorted slot `slot`. The last entry moves into the removed entry's
+    /// place and the slot naming it is renamed, so no other entry moves, and the sorted slots
+    /// after `slot` move down one. Allocates nothing.
+    ///
+    /// The slot naming the last entry is found by the index it holds, not by a search on the
+    /// entry's key, so it is found whatever order the slots are in, and no slot is left naming
+    /// past the entries, even in a bucket read from a file whose slots are out of order. The scan
+    /// is one pass over the slots, as the shift that removes `slot` is.
+    fn remove_at(&mut self, slot: usize) {
+        let entry_index = self.sorted_index[slot] as usize;
+        let last = self.entry.len() - 1;
+        if entry_index != last
+            && let Some(moved_slot) = self
+                .sorted_index
+                .iter()
+                .position(|&index| index as usize == last)
+        {
+            self.sorted_index[moved_slot] = entry_index as u32;
+        }
+        self.sorted_index.remove(slot);
+        self.entry.swap_remove(entry_index);
     }
 }
 
@@ -1221,8 +1264,7 @@ impl LocalMutableStore {
                     let stored = bytes
                         .as_ref()
                         .first_chunk::<4>()
-                        .map(|value| u32::from_ne_bytes(*value))
-                        .unwrap_or_default();
+                        .map_or_default(|value| u32::from_ne_bytes(*value));
                     match stored {
                         x if x == MutableStoreVersion::LazyFanOut as u32 => {
                             version = MutableStoreVersion::LazyFanOut;
@@ -1305,6 +1347,10 @@ impl LocalMutableStore {
             flush_delay_seconds,
             needs_upgrade: AtomicBool::new(needs_upgrade),
             authoritative,
+            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
+                settings.max_parallel_background_flushes,
+                &crate::local::background_flush::MUTABLE,
+            ),
             version,
             settings,
         };
@@ -1339,6 +1385,10 @@ impl LocalMutableStore {
             // Authoritative: a corrupt bucket must fail the upgrade, not be
             // silently dropped.
             authoritative: true,
+            background_flushes: crate::local::background_flush::BackgroundFlushes::new(
+                None,
+                &crate::local::background_flush::MUTABLE,
+            ),
             version: MutableStoreVersion::LazyFanOut,
             settings: MutableStoreSettings::default(),
         }
@@ -1464,7 +1514,8 @@ impl LocalMutableStore {
     }
 
     /// Writes out every dirty bucket in one group, after a delay, as the immutable store's
-    /// delayed flush does.
+    /// delayed flush does. Once the delay is up, a sweep with something to write waits for room
+    /// under [`MutableStoreSettings::max_parallel_background_flushes`].
     ///
     /// One sweep per group rather than a task per bucket — the shape the immutable
     /// store's delayed flush has. See [`MutableStoreGroup::flush`] for why the handle
@@ -1483,9 +1534,30 @@ impl LocalMutableStore {
     /// it was about to write had already been invalidated and must not reach disk.
     #[lore_macro::test_pub]
     async fn flush_delayed(weak_ref: Weak<LocalMutableStore>, group_index: usize, delay: u64) {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        // Even a zero sleep waits for the timer's next millisecond tick.
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
         #[cfg(feature = "test-util")]
         let _task = crate::test_util::store_task(crate::test_util::StoreTask::MutableDelayedFlush);
+        let Some(store) = weak_ref.upgrade().filter(|store| store.path.is_some()) else {
+            return;
+        };
+        // A sweep that is to write nothing takes no turn under the cap, and isn't counted as a
+        // flush. Changes made after this look are still written by the sweep, without a turn.
+        let flushes = store.group[group_index]
+            .dirty
+            .iter()
+            .any(|flag| flag.load(atomic::Ordering::Relaxed))
+            .then(|| store.background_flushes.clone());
+        // Waits without a strong reference, so that a store dropped meanwhile isn't kept alive by
+        // the flushes queued behind the cap. The group's `scheduled` flag stays set while this
+        // waits, so a change made meanwhile is written by this sweep rather than queueing another.
+        drop(store);
+        let _flush = match &flushes {
+            Some(flushes) => Some(flushes.begin(group_index).await),
+            None => None,
+        };
         if let Some(store) = weak_ref.upgrade()
             && let Some(path) = store.path.as_ref()
         {
@@ -1567,7 +1639,7 @@ impl LocalMutableStore {
                     path,
                     group_index,
                     bucket_index,
-                    false, /* Don't wait and sync all data to storage media */
+                    FlushOptions::default(),
                 )
                 .await;
             }
@@ -1587,7 +1659,7 @@ impl LocalMutableStore {
     async fn flush_all(
         self: Arc<Self>,
         path: Option<Arc<PathBuf>>,
-        sync_data: bool,
+        options: FlushOptions,
     ) -> Result<(), LocalMutableStoreError> {
         let Some(path) = path else {
             return Ok(());
@@ -1628,7 +1700,7 @@ impl LocalMutableStore {
                     &group.pending_level,
                     path.as_ref(),
                     group_index,
-                    sync_data,
+                    options.sync_data,
                 )
                 .await
                 .map_err(|e| {
@@ -1675,7 +1747,7 @@ impl LocalMutableStore {
                 let needs_two_phase_commit = fan_out_aware && committed_level != active_buckets;
 
                 if needs_two_phase_commit && first_err.is_none() {
-                    // T10 two-phase commit. Every [0..active_buckets] bucket gets a .new file (skipping empties at index >= committed_level since no old file exists there to overwrite). After all .new files are durable, write level.pending as the commit point. Then rename .new -> final, write the level marker, delete level.pending. Recovery on the next store open rolls forward from any pending state.
+                    // T10 two-phase commit. Every [0..active_buckets] bucket gets a .new file (skipping clean buckets at index >= committed_level). After all .new files are durable, write level.pending as the commit point. Then rename .new -> final, write the level marker, delete level.pending. Recovery on the next store open rolls forward from any pending state.
                     if let Err(e) = lore_io::IoDriver::global()
                         .create_dir_all(&group_path)
                         .await
@@ -1700,22 +1772,18 @@ impl LocalMutableStore {
                             }
                             // bucket() not try_bucket(): must_overwrite_old paths need a guard
                             // for serialize_to_new even on slots that were never touched.
+                            // A flagged bucket is written even when a removal emptied it: a
+                            // group without a level marker can hold its file from the flat
+                            // layout, which the commit would otherwise leave holding the removed
+                            // entries.
                             let bucket = group.bucket(bucket_index).clone().read_owned().await;
-                            // Re-check after lock acquire — concurrent paths may have just dirtied or undirtied this bucket.
-                            if bucket.entry.is_empty() && !must_overwrite_old {
-                                // Nothing to write and no older file to overwrite, so the flag
-                                // is settled here, under the read lock every writer is
-                                // excluded by: left set, it would keep the store claimed.
-                                group.dirty[bucket_index].store(false, atomic::Ordering::Relaxed);
-                                continue;
-                            }
                             let res = MutableStoreBucket::serialize_to_new(
                                 bucket,
                                 group.clone(),
                                 path.as_ref(),
                                 group_index,
                                 bucket_index,
-                                sync_data,
+                                options,
                             )
                             .await;
                             match res {
@@ -1735,7 +1803,7 @@ impl LocalMutableStore {
                             && let Err(err) = crate::local::fan_out::write_level_marker(
                                 &group_path,
                                 active_buckets,
-                                sync_data,
+                                options.sync_data,
                                 Some(&group.writes),
                             )
                             .await
@@ -1774,7 +1842,7 @@ impl LocalMutableStore {
                             match crate::local::fan_out::write_level_pending(
                                 &group_path,
                                 active_buckets,
-                                sync_data,
+                                options.sync_data,
                                 Some(&group.writes),
                             )
                             .await
@@ -1819,7 +1887,7 @@ impl LocalMutableStore {
                             && let Err(err) = crate::local::fan_out::write_level_marker(
                                 &group_path,
                                 active_buckets,
-                                sync_data,
+                                options.sync_data,
                                 Some(&group.writes),
                             )
                             .await
@@ -1856,7 +1924,7 @@ impl LocalMutableStore {
                         }
                     }
                 } else if first_err.is_none() {
-                    // Regular flush at unchanged level: per-file .tmp + atomic rename for dirty buckets only. No marker write — marker already reflects the current level.
+                    // Regular flush at unchanged level, for dirty buckets only. No marker write — marker already reflects the current level.
                     for bucket_index in 0..active_buckets {
                         if !group.dirty[bucket_index].load(atomic::Ordering::Relaxed) {
                             continue;
@@ -1871,7 +1939,7 @@ impl LocalMutableStore {
                             path.as_ref(),
                             group_index,
                             bucket_index,
-                            sync_data,
+                            options,
                         )
                         .await;
                         if let Err(err) = res
@@ -2027,6 +2095,11 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         self.lock.as_ref()?.try_join(Intent::Read)
     }
 
+    /// Marks the key type in byte 2, as every key this store keeps.
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        Key::make_typed(key, key_type).hash()
+    }
+
     // Assumes that payload has been validated to match the given hash prior to
     // calling this function to store the content payload - no hash validation done
     async fn store(
@@ -2060,29 +2133,9 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
             })?;
         }
 
-        let (existing_value, match_made, insert_slot) = bucket.lookup(partition, key.hash());
-
-        if match_made {
-            // Previous entry found
-            if existing_value == value {
-                return Ok(());
-            }
-            let entry_index = bucket.sorted_index[insert_slot] as usize;
-            bucket.entry[entry_index].value = value;
-        } else {
-            if value.is_zero() {
-                return Ok(());
-            }
-
-            // inject new entry
-            let count = bucket.entry.len();
-            bucket.sorted_index.insert(insert_slot, count as u32);
-
-            bucket.entry.push(MutableStoreEntry {
-                key: key.hash(),
-                partition,
-                value,
-            });
+        let looked_up = bucket.lookup(partition, key.hash());
+        if !bucket.set(partition, key.hash(), value, looked_up) {
+            return Ok(());
         }
 
         // Flagged while the write lock is still held, so a flush serializing under the
@@ -2194,39 +2247,10 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
             })?;
         }
 
-        let (existing_value, match_made, insert_slot) = bucket.lookup(partition, key.hash());
-
-        if match_made {
-            // Previous entry found, check if we can CAS
-            if existing_value != expected {
-                // Value is not the expected, return stored value
-                return Ok(existing_value);
-            }
-            // Already the value asked for: the swap succeeds with nothing to change, so the
-            // bucket is left unflagged — a flagged bucket is rewritten by the next flush, and
-            // keeps the store claimed until it is.
-            if value == existing_value {
-                return Ok(existing_value);
-            }
-            // Value is the expected, swap to new value
-            let entry_index = bucket.sorted_index[insert_slot] as usize;
-            bucket.entry[entry_index].value = value;
-        } else {
-            // Previous entry not found, check if we can CAS
-            if !expected.is_zero() {
-                // Value is not the expected, return stored value
-                return Ok(Hash::default());
-            }
-
-            // inject new entry
-            let count = bucket.entry.len();
-            bucket.sorted_index.insert(insert_slot, count as u32);
-
-            bucket.entry.push(MutableStoreEntry {
-                key: key.hash(),
-                partition,
-                value,
-            });
+        let looked_up = bucket.lookup(partition, key.hash());
+        let held = looked_up.0;
+        if held != expected || !bucket.set(partition, key.hash(), value, looked_up) {
+            return Ok(held);
         }
 
         // Flagged while the write lock is still held, so a flush serializing under the
@@ -2235,14 +2259,14 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         drop(bucket);
         self.clone().schedule_flush(group_index).await;
 
-        // Value was created or updated, return previously stored value (the expected) to indicate this
-        Ok(existing_value)
+        Ok(held)
     }
 
     async fn list(
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        _consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         let (stream, sender) = KeyValueStream::new();
 
@@ -2306,7 +2330,7 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         Ok(stream)
     }
 
-    async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -2334,7 +2358,7 @@ impl crate::mutable_store::MutableStore for LocalMutableStore {
         let hold = self.hold(Intent::Write).await?;
         let flushed = self
             .clone()
-            .flush_all(Some(path), sync_data)
+            .flush_all(Some(path), options)
             .await
             .map_err(|e| StoreError::internal_with_context(e, "Failed to flush store to disk"));
         // The claim this flush took, if it took one, goes first, so that the flocks this
@@ -2361,7 +2385,7 @@ async fn maybe_fan_out_mutable_group(
     authoritative: bool,
 ) -> Result<(), LocalMutableStoreError> {
     let n = group.bucket_count.load(atomic::Ordering::Relaxed);
-    if n >= crate::local::fan_out::FAN_OUT_LEVEL_MAX {
+    if !crate::local::fan_out::can_fan_out(n) {
         return Ok(());
     }
     // Scan dirty buckets briefly under read locks to find max entry count.

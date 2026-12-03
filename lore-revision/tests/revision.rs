@@ -202,6 +202,61 @@ mod tests {
             .await;
     }
 
+    // The latest names a state that is never stored: the search stops before it reads one.
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn a_cancelled_resolve_by_number_returns_cancelled() {
+        let execution = setup_test_execution();
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (immutable, mutable, _execution) =
+                    test_store_create().await.expect("Failed to create stores");
+                let tempdir = generate_tempdir();
+                let write_token =
+                    lore_revision::repository::RepositoryWriteToken::acquire(tempdir.path()).await;
+                let repository = Arc::new(
+                    RepositoryContext::new(
+                        default_repository_creation_args(immutable, mutable)
+                            .with_path(tempdir.path()),
+                    )
+                    .with_write_token(write_token.share()),
+                );
+                let branch = lore_base::types::BranchId::from(uuid::Uuid::now_v7());
+                lore_revision::branch::store_latest(
+                    repository.clone(),
+                    branch,
+                    lore_base::types::Hash::default(),
+                    lore_base::types::Hash::from([1; 32]),
+                    lore_revision::branch::BranchLatestStatus::Divergent,
+                )
+                .await
+                .expect("Seeding the latest must succeed");
+
+                let cancellation = lore_revision::runtime::Cancellation::new();
+                cancellation.cancel();
+                let cancelled = Arc::new(
+                    lore_revision::interface::ExecutionContext::new_client(
+                        lore_revision::interface::LoreGlobalArgs::default(),
+                        lore_revision::relay::EventDispatcher::no_dispatch(),
+                    )
+                    .with_cancellation(cancellation),
+                );
+                let err = LORE_CONTEXT
+                    .scope(
+                        cancelled,
+                        revision::resolve_boxed(
+                            repository,
+                            format!("{branch}@1"),
+                            ResolveSearchLocation::Local,
+                        ),
+                    )
+                    .await
+                    .expect_err("a cancelled resolve finds no revision");
+                assert!(err.is_cancelled(), "{err:?}");
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn test_diff3() {
         let (_immutable_store, _mutable_store, execution) =
@@ -321,10 +376,35 @@ mod tests {
     #[test]
     fn from_metadata_with_truncated_utf8_value() {
         use lore_revision::metadata::Metadata;
+        use lore_revision::metadata::MetadataType;
         use lore_revision::revision::RevisionMetadata;
 
         let mut metadata = Metadata::new();
-        // Truncated UTF-8: \xe4\xb8 is a 3-byte sequence missing the final byte
+        // Truncated UTF-8: \xe4\xb8 is a 3-byte sequence missing the final byte,
+        // stored under the type that says it is text.
+        metadata
+            .set_typed("message", b"\xe4\xb8", MetadataType::String)
+            .expect("set message");
+        metadata
+            .set_typed("created-by", b"\xe4\xb8", MetadataType::String)
+            .expect("set created-by");
+
+        let rev = RevisionMetadata::from_metadata(metadata);
+
+        // message falls back to "<binary>" for invalid UTF-8
+        assert_eq!(rev.message, "<binary>");
+        // created_by falls back to None for invalid UTF-8
+        assert!(rev.created_by.is_none());
+    }
+
+    /// The same bytes under the type that says they are not text are not read at
+    /// all: an entry is read for what it says it is, and binary is not a message.
+    #[test]
+    fn from_metadata_ignores_a_text_key_stored_as_binary() {
+        use lore_revision::metadata::Metadata;
+        use lore_revision::revision::RevisionMetadata;
+
+        let mut metadata = Metadata::new();
         metadata
             .set_binary("message", b"\xe4\xb8")
             .expect("set_binary message");
@@ -334,9 +414,31 @@ mod tests {
 
         let rev = RevisionMetadata::from_metadata(metadata);
 
-        // message falls back to "<binary>" for invalid UTF-8
-        assert_eq!(rev.message, "<binary>");
-        // created_by falls back to None for invalid UTF-8
+        assert_eq!(rev.message, "");
         assert!(rev.created_by.is_none());
+    }
+
+    #[test]
+    fn from_metadata_reads_every_origin_revision() {
+        use lore_base::types::Hash;
+        use lore_revision::metadata;
+        use lore_revision::metadata::Metadata;
+        use lore_revision::revision::RevisionMetadata;
+
+        let cherry_picked = Hash::from([1; 32]);
+        let reverted = Hash::from([2; 32]);
+
+        let mut metadata = Metadata::new();
+        metadata
+            .set_hash(metadata::CHERRY_PICKED_FROM, cherry_picked)
+            .expect("set cherry-picked-from");
+        metadata
+            .set_hash(metadata::REVERTED_FROM, reverted)
+            .expect("set reverted-from");
+
+        let rev = RevisionMetadata::from_metadata(metadata);
+
+        assert_eq!(rev.cherry_picked_from, Some(cherry_picked));
+        assert_eq!(rev.reverted_from, Some(reverted));
     }
 }

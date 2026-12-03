@@ -3,6 +3,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
@@ -45,7 +46,9 @@ use crate::util::convert_user_paths;
 
 /// Arguments for retrieving file information (size, hash, staged status).
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(info_local)]
 pub struct LoreFileInfoArgs {
     /// Array of paths
@@ -69,7 +72,6 @@ pub struct LoreFileInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -78,12 +80,12 @@ pub struct LoreFileInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileInfo`](crate::interface::LoreEvent::FileInfo) | Emitted for each file with its metadata (size, hash, staged status, etc.), including local/filtered info when requested |
-pub async fn info(
+pub fn info(
     globals: LoreGlobalArgs,
     args: LoreFileInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, info_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, info_local)
 }
 
 fn info_local(
@@ -114,7 +116,9 @@ async fn info_impl(
 
 /// Arguments for diffing files between two revisions.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(diff_local)]
 pub struct LoreFileDiffArgs {
     /// An array of paths
@@ -144,7 +148,6 @@ pub struct LoreFileDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -153,12 +156,12 @@ pub struct LoreFileDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted for each file that differs between the two revisions |
-pub async fn diff(
+pub fn diff(
     globals: LoreGlobalArgs,
     args: LoreFileDiffArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, diff_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, diff_local)
 }
 
 fn diff_local(
@@ -186,18 +189,33 @@ async fn diff_impl(
         args.target_revision.into(),
         paths,
         args.diff3 != 0,
-        file::diff::DiffOptions {
-            context_lines: args.context_lines,
-            ignore_whitespace_eol: args.ignore_whitespace_eol != 0,
-            ignore_whitespace_inline: args.ignore_whitespace_inline != 0,
-        },
+        diff_options(
+            args.context_lines,
+            args.ignore_whitespace_eol,
+            args.ignore_whitespace_inline,
+        ),
     )
     .await
 }
 
+/// The options of a diff's patches, from the fields of a C API call's arguments that give them.
+pub(crate) fn diff_options(
+    context_lines: u32,
+    ignore_whitespace_eol: u8,
+    ignore_whitespace_inline: u8,
+) -> file::diff::DiffOptions {
+    file::diff::DiffOptions {
+        context_lines,
+        ignore_whitespace_eol: ignore_whitespace_eol != 0,
+        ignore_whitespace_inline: ignore_whitespace_inline != 0,
+    }
+}
+
 /// Arguments for clearing all metadata associated with a file.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_clear_local)]
 pub struct LoreFileMetadataClearArgs {
     /// Which file to clear metadata for
@@ -215,7 +233,6 @@ pub struct LoreFileMetadataClearArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -224,12 +241,12 @@ pub struct LoreFileMetadataClearArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::MetadataClearFile`](crate::interface::LoreEvent::MetadataClearFile) | Emitted when metadata has been cleared for the file |
-pub async fn metadata_clear(
+pub fn metadata_clear(
     globals: LoreGlobalArgs,
     args: LoreFileMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_clear_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_clear_local)
 }
 
 fn metadata_clear_local(
@@ -250,7 +267,9 @@ fn metadata_clear_local(
 
 /// Arguments for retrieving a single metadata value for a file by key and revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_get_local)]
 pub struct LoreFileMetadataGetArgs {
     /// Revision to get metadata for
@@ -272,7 +291,6 @@ pub struct LoreFileMetadataGetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -281,12 +299,12 @@ pub struct LoreFileMetadataGetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for the requested metadata key/value pair |
-pub async fn metadata_get(
+pub fn metadata_get(
     globals: LoreGlobalArgs,
     args: LoreFileMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_get_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_get_local)
 }
 
 fn metadata_get_local(
@@ -312,7 +330,9 @@ fn metadata_get_local(
 
 /// Arguments for listing all metadata key/value pairs for a file at a revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_list_local)]
 pub struct LoreFileMetadataListArgs {
     /// What to list metadata for
@@ -332,7 +352,6 @@ pub struct LoreFileMetadataListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -341,12 +360,12 @@ pub struct LoreFileMetadataListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata key/value pair associated with the file |
-pub async fn metadata_list(
+pub fn metadata_list(
     globals: LoreGlobalArgs,
     args: LoreFileMetadataListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_list_local)
 }
 
 fn metadata_list_local(
@@ -367,7 +386,9 @@ fn metadata_list_local(
 
 /// Arguments for setting metadata key/value pairs on one or more files.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_set_local)]
 pub struct LoreFileMetadataSetArgs {
     /// An array of paths
@@ -393,15 +414,14 @@ pub struct LoreFileMetadataSetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
-pub async fn metadata_set(
+pub fn metadata_set(
     globals: LoreGlobalArgs,
     args: LoreFileMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_set_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_set_local)
 }
 
 fn metadata_set_local(
@@ -474,14 +494,17 @@ async fn metadata_set_impl(
 
 /// Arguments for staging one or more files for the next commit.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(stage_local)]
 pub struct LoreFileStageArgs {
     /// An array of paths
     pub paths: LoreArray<LoreString>,
     /// Case change handling, 0 = error, 1 = update filesystem (keep), 2 = update repository (rename)
     pub case_change: u32,
-    /// Force a recursive filesystem scan of directory paths (no effect on file paths)
+    /// Walk directory paths recursively on the filesystem, as the global `force` argument also
+    /// does (no effect on file paths)
     pub scan: u8,
 }
 
@@ -504,6 +527,11 @@ pub struct LoreFileStageArgs {
 ///   and the dirty flags are disregarded. Use this when you need a full
 ///   reconciliation (e.g. after operations that may have changed files
 ///   without going through the dirty-tracking path).
+/// - **Forced directory paths**, with the global `force` argument, are walked
+///   as with [`scan`](LoreFileStageArgs::scan), past the ignore file and the
+///   view: everything in the directory but Lore's own entries is staged,
+///   unchanged files included, with the deletion of what the working tree no
+///   longer holds, except what the view leaves out.
 ///
 /// # Events
 ///
@@ -514,7 +542,6 @@ pub struct LoreFileStageArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -528,12 +555,12 @@ pub struct LoreFileStageArgs {
 /// | [`LoreEvent::FileStageRevision`](crate::interface::LoreEvent::FileStageRevision) | Emitted with the resulting staged revision, or when no changes are found |
 /// | [`LoreEvent::FileStageFile`](crate::interface::LoreEvent::FileStageFile) | Emitted for each file staged or staged for deletion |
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by filters |
-pub async fn stage(
+pub fn stage(
     globals: LoreGlobalArgs,
     args: LoreFileStageArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, stage_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, stage_local)
 }
 
 fn stage_local(
@@ -562,7 +589,9 @@ fn stage_local(
 
 /// Arguments for staging one or more files as merge resolutions.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(stage_merge_local)]
 pub struct LoreFileStageMergeArgs {
     /// Paths to files to stage as merge
@@ -580,7 +609,6 @@ pub struct LoreFileStageMergeArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -592,12 +620,12 @@ pub struct LoreFileStageMergeArgs {
 /// | [`LoreEvent::FileStageProgress`](crate::interface::LoreEvent::FileStageProgress) | Emitted periodically during merge-staging |
 /// | [`LoreEvent::FileStageRevision`](crate::interface::LoreEvent::FileStageRevision) | Emitted with the resulting staged revision |
 /// | [`LoreEvent::FileStageFile`](crate::interface::LoreEvent::FileStageFile) | Emitted for each file staged |
-pub async fn stage_merge(
+pub fn stage_merge(
     globals: LoreGlobalArgs,
     args: LoreFileStageMergeArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, stage_merge_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, stage_merge_local)
 }
 
 fn stage_merge_local(
@@ -618,7 +646,9 @@ fn stage_merge_local(
 
 /// Arguments for staging a file move from one path to another.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(stage_move_local)]
 pub struct LoreFileStageMoveArgs {
     /// Original path of file
@@ -638,7 +668,6 @@ pub struct LoreFileStageMoveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -650,12 +679,12 @@ pub struct LoreFileStageMoveArgs {
 /// | [`LoreEvent::FileStageEnd`](crate::interface::LoreEvent::FileStageEnd) | Emitted when move staging completes |
 /// | [`LoreEvent::FileStageRevision`](crate::interface::LoreEvent::FileStageRevision) | Emitted with the resulting staged revision |
 /// | [`LoreEvent::FileStageFile`](crate::interface::LoreEvent::FileStageFile) | Emitted for deletion of the original path and for the new path being staged |
-pub async fn stage_move(
+pub fn stage_move(
     globals: LoreGlobalArgs,
     args: LoreFileStageMoveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, stage_move_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, stage_move_local)
 }
 
 fn stage_move_local(
@@ -688,19 +717,28 @@ fn stage_move_local(
 
 /// Arguments for marking files dirty in the staged state (add/modify/delete inferred from filesystem).
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dirty_local)]
 pub struct LoreFileDirtyArgs {
     /// An array of paths
     pub paths: LoreArray<LoreString>,
+    /// Marks a file the current revision holds only where its name as the file system spells it
+    /// differs from the name Lore holds for it, a rename marked with `lore dirty move` included,
+    /// its size or its mode from that revision, or its modified time from its modified-time record.
+    /// A file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies
+    /// in a folder of a linked repository that another link also mounts. No content is read, so a
+    /// file with no record, or of a FUSE instance, is marked.
+    pub check_dirty: u8,
 }
 
-pub async fn dirty(
+pub fn dirty(
     globals: LoreGlobalArgs,
     args: LoreFileDirtyArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dirty_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dirty_local)
 }
 
 fn dirty_local(
@@ -713,13 +751,21 @@ fn dirty_local(
         callback,
         args,
         dirty,
-        move |repository, _token, args| file::dirty::dirty(repository, args.paths),
+        move |repository, _token, args| {
+            if args.check_dirty != 0 {
+                Either::Left(file::dirty::check_dirty(repository, args.paths))
+            } else {
+                Either::Right(file::dirty::dirty(repository, args.paths))
+            }
+        },
     )
 }
 
 /// Arguments for marking a file dirty-moved (relocates the staged node, no filesystem checks).
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dirty_move_local)]
 pub struct LoreFileDirtyMoveArgs {
     /// Original path of file
@@ -728,12 +774,12 @@ pub struct LoreFileDirtyMoveArgs {
     pub to_path: LoreString,
 }
 
-pub async fn dirty_move(
+pub fn dirty_move(
     globals: LoreGlobalArgs,
     args: LoreFileDirtyMoveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dirty_move_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dirty_move_local)
 }
 
 fn dirty_move_local(
@@ -756,7 +802,9 @@ fn dirty_move_local(
 
 /// Arguments for marking a file dirty-copied (creates a new staged destination node, no filesystem checks).
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dirty_copy_local)]
 pub struct LoreFileDirtyCopyArgs {
     /// Source path of file
@@ -765,12 +813,12 @@ pub struct LoreFileDirtyCopyArgs {
     pub to_path: LoreString,
 }
 
-pub async fn dirty_copy(
+pub fn dirty_copy(
     globals: LoreGlobalArgs,
     args: LoreFileDirtyCopyArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dirty_copy_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dirty_copy_local)
 }
 
 fn dirty_copy_local(
@@ -795,7 +843,9 @@ fn dirty_copy_local(
 
 /// Arguments for removing one or more files from the staged changeset.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(unstage_local)]
 pub struct LoreFileUnstageArgs {
     /// An array of paths
@@ -813,7 +863,6 @@ pub struct LoreFileUnstageArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -826,12 +875,12 @@ pub struct LoreFileUnstageArgs {
 /// | [`LoreEvent::FileUnstageEnd`](crate::interface::LoreEvent::FileUnstageEnd) | Emitted when unstaging completes |
 /// | [`LoreEvent::FileUnstageRevision`](crate::interface::LoreEvent::FileUnstageRevision) | Emitted with the resulting staged revision |
 /// | [`LoreEvent::FileUnstageFile`](crate::interface::LoreEvent::FileUnstageFile) | Emitted for each file that was unstaged |
-pub async fn unstage(
+pub fn unstage(
     globals: LoreGlobalArgs,
     args: LoreFileUnstageArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, unstage_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, unstage_local)
 }
 
 fn unstage_local(
@@ -845,26 +894,31 @@ fn unstage_local(
         args,
         unstage,
         move |repository, token, args| async move {
-            let options = UnstageOptions { single_node: false };
+            let options = UnstageOptions::default();
             file::unstage::unstage(repository, &token, args.paths, options).await
         },
     )
 }
 
-/// Arguments for resetting files to a revision, optionally purging untracked files.
+/// Arguments for resetting files to a revision, optionally deleting what the revision does not
+/// hold.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(reset_local)]
 pub struct LoreFileResetArgs {
     /// Pointer to an array of paths
     pub paths: LoreArray<LoreString>,
     /// Revision to reset files into
     pub revision: LoreString,
-    /// Purge untracked files
+    /// Delete what the revision does not hold within the view: untracked files, whatever the
+    /// ignore file says, and files the view excludes. Nested repositories stay
     pub purge: u8,
 }
 
-/// Resets one or more files to a specified revision, optionally purging untracked files.
+/// Resets one or more files to a specified revision, optionally deleting what the revision does
+/// not hold.
 ///
 /// # Events
 ///
@@ -875,7 +929,6 @@ pub struct LoreFileResetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -890,12 +943,12 @@ pub struct LoreFileResetArgs {
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization |
 /// | [`LoreEvent::RevisionSyncFile`](crate::interface::LoreEvent::RevisionSyncFile) | Emitted for each file materialized |
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by filters |
-pub async fn reset(
+pub fn reset(
     globals: LoreGlobalArgs,
     args: LoreFileResetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, reset_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, reset_local)
 }
 
 fn reset_local(
@@ -921,14 +974,17 @@ fn reset_local(
 
 /// Arguments for resetting files to the last merged revision on a branch.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(reset_to_last_merged_local)]
 pub struct LoreFileResetToLastMergedArgs {
     /// Pointer to an array of paths
     pub paths: LoreArray<LoreString>,
     /// Branch whose last merged revision to reset to
     pub branch: LoreString,
-    /// Purge untracked files
+    /// Delete what the revision does not hold within the view: untracked files, whatever the
+    /// ignore file says, and files the view excludes. Nested repositories stay
     pub purge: u8,
     /// Merge side to restore, 0 = resolved (the merge revision), 1 = self ("mine"), 2 = other ("theirs")
     pub merge_side: u32,
@@ -945,7 +1001,6 @@ pub struct LoreFileResetToLastMergedArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -959,12 +1014,12 @@ pub struct LoreFileResetToLastMergedArgs {
 /// | [`LoreEvent::FileResetFile`](crate::interface::LoreEvent::FileResetFile) | Emitted for each file that was reset |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization |
 /// | [`LoreEvent::RevisionSyncFile`](crate::interface::LoreEvent::RevisionSyncFile) | Emitted for each file materialized |
-pub async fn reset_to_last_merged(
+pub fn reset_to_last_merged(
     globals: LoreGlobalArgs,
     args: LoreFileResetToLastMergedArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, reset_to_last_merged_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, reset_to_last_merged_local)
 }
 
 fn reset_to_last_merged_local(
@@ -996,7 +1051,9 @@ fn reset_to_last_merged_local(
 
 /// Arguments for writing a file to a destination by path/revision or by address.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(write_local)]
 pub struct LoreFileWriteArgs {
     /// Address of data to write; takes precedence over `path` when non-empty
@@ -1020,7 +1077,6 @@ pub struct LoreFileWriteArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1030,12 +1086,12 @@ pub struct LoreFileWriteArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::FileWrite`](crate::interface::LoreEvent::FileWrite) | Emitted when the file has been successfully written to the repository |
 /// | [`LoreEvent::FileWrite`](crate::interface::LoreEvent::FileWrite) | Emitted when writing an address-based file |
-pub async fn write(
+pub fn write(
     globals: LoreGlobalArgs,
     args: LoreFileWriteArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, write_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, write_local)
 }
 
 async fn write_local(
@@ -1108,7 +1164,9 @@ async fn write_impl(
 
 /// Arguments for permanently removing a file or address from repository history.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(obliterate_local)]
 pub struct LoreFileObliterateArgs {
     /// Address of data to obliterate; takes precedence over `path` when non-empty
@@ -1128,7 +1186,6 @@ pub struct LoreFileObliterateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1137,12 +1194,12 @@ pub struct LoreFileObliterateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileObliterate`](crate::interface::LoreEvent::FileObliterate) | Emitted for each file permanently removed from repository history |
-pub async fn obliterate(
+pub fn obliterate(
     globals: LoreGlobalArgs,
     args: LoreFileObliterateArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, obliterate_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, obliterate_local)
 }
 
 fn obliterate_local(
@@ -1183,7 +1240,9 @@ async fn obliterate_impl(
 
 /// Arguments for dumping the binary content of a file by path or address.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dump_local)]
 pub struct LoreFileDumpArgs {
     /// Address of data to dump; takes precedence over `path` when non-empty
@@ -1203,7 +1262,6 @@ pub struct LoreFileDumpArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1212,12 +1270,12 @@ pub struct LoreFileDumpArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileDump`](crate::interface::LoreEvent::FileDump) | Emitted with binary content of the requested file |
-pub async fn dump(
+pub fn dump(
     globals: LoreGlobalArgs,
     args: LoreFileDumpArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dump_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dump_local)
 }
 
 fn dump_local(
@@ -1248,7 +1306,9 @@ async fn dump_impl(
 
 /// Arguments for computing the hash and size of one or more files.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(hash_local)]
 pub struct LoreFileHashArgs {
     /// An array of paths
@@ -1266,7 +1326,6 @@ pub struct LoreFileHashArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1275,12 +1334,12 @@ pub struct LoreFileHashArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileHash`](crate::interface::LoreEvent::FileHash) | Emitted with the computed hash and size of the specified file |
-pub async fn hash(
+pub fn hash(
     globals: LoreGlobalArgs,
     args: LoreFileHashArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, hash_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, hash_local)
 }
 
 fn hash_local(
@@ -1303,7 +1362,9 @@ async fn hash_impl(
 
 /// Arguments for retrieving the revision history of a specific file.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(history_local)]
 pub struct LoreFileHistoryArgs {
     /// A path to a file
@@ -1332,7 +1393,6 @@ pub struct LoreFileHistoryArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1341,12 +1401,12 @@ pub struct LoreFileHistoryArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileHistory`](crate::interface::LoreEvent::FileHistory) | Emitted for each revision in which the file was modified |
-pub async fn history(
+pub fn history(
     globals: LoreGlobalArgs,
     args: LoreFileHistoryArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, history_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, history_local)
 }
 
 fn history_local(
@@ -1370,7 +1430,9 @@ fn history_local(
 
 /// Arguments for attributing the lines of a file to the revisions that last changed them.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(audit_local)]
 pub struct LoreFileAuditArgs {
     /// A path to a file
@@ -1410,7 +1472,6 @@ pub struct LoreFileAuditArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1419,12 +1480,12 @@ pub struct LoreFileAuditArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::FileAudit`](crate::interface::LoreEvent::FileAudit) | Emitted for each range of consecutive lines sharing an attribution |
-pub async fn audit(
+pub fn audit(
     globals: LoreGlobalArgs,
     args: LoreFileAuditArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, audit_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, audit_local)
 }
 
 fn audit_local(

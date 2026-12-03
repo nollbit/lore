@@ -6,10 +6,11 @@
 //! attaches the outer `Client` write token (held by clone for cross-thread
 //! exclusion on the destination path) must grant write capability via
 //! `try_write_mutable_store`. Without this, `branch::create`'s internal
-//! helpers (`store_name_to_id`, `metadata_store`, `store_latest`) fail
-//! with `WriteRequired`.
+//! writes (`create_record`'s metadata swap, `claim_name`, `store_latest`)
+//! fail with `WriteRequired`.
 use std::sync::Arc;
 
+use lore_revision::repository::LockSharing;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::get_or_create_repository_lock;
@@ -91,9 +92,14 @@ async fn a_context_without_command_locks_holds_no_write_token() {
 async fn a_context_without_command_locks_holds_no_repository_lock() {
     let temp_dir = lore_base::test_util::TempDir::new("lore-repository-lock-test-");
     let dot_path = temp_dir.path().to_path_buf();
-    let (lock, stores) = get_or_create_repository_lock(dot_path.clone(), StoreHold::default())
-        .await
-        .expect("the repository lock is taken");
+    let (lock, stores) = get_or_create_repository_lock(
+        dot_path.clone(),
+        StoreHold::default(),
+        true,
+        LockSharing::Shared,
+    )
+    .await
+    .expect("the repository lock is taken");
     let held = Arc::downgrade(&lock);
     let ctx = Arc::try_unwrap(in_memory_context().await)
         .expect("sole owner")
@@ -105,10 +111,30 @@ async fn a_context_without_command_locks_holds_no_repository_lock() {
     assert!(held.upgrade().is_none(), "the copy holds the lock");
     let _later = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        get_or_create_repository_lock(dot_path, StoreHold::default()),
+        get_or_create_repository_lock(dot_path, StoreHold::default(), true, LockSharing::Shared),
     )
     .await
     .expect("a later command takes the lock while the copy lives")
     .expect("the repository lock is taken again");
     drop(unlocked);
+}
+
+/// Trying for the write token takes nothing while another command holds it, and takes it once
+/// that command lets it go.
+#[tokio::test]
+async fn trying_for_a_write_token_another_command_holds_takes_nothing() {
+    let temp_dir = lore_base::test_util::TempDir::new("lore-write-token-try-");
+    let held = RepositoryWriteToken::acquire(&temp_dir).await;
+
+    assert!(
+        RepositoryWriteToken::try_acquire(&temp_dir).is_none(),
+        "a held write token is not taken"
+    );
+    drop(held);
+    let taken = RepositoryWriteToken::try_acquire(&temp_dir);
+    assert!(taken.is_some(), "a free write token is taken");
+    assert!(
+        RepositoryWriteToken::try_acquire(&temp_dir).is_none(),
+        "and held by the token taken"
+    );
 }

@@ -3,22 +3,19 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_proto::RepositoryDeleteRequest;
 use lore_proto::RepositoryDeleteResponse;
 use lore_revision::branch;
-use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use lore_telemetry::InstrumentProvider;
-use tokio_stream::StreamExt;
 use tonic::Extensions;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
-use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
@@ -26,11 +23,14 @@ use super::repository_query::repository_query_id;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::RepositoryAdministration;
 use crate::grpc::ServerResultExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_authorization_header;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
-use crate::grpc::may_administer_repository;
+use crate::grpc::repository_administration;
+use crate::grpc::requested_repository_id;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "RepositoryDelete::handle", skip_all)]
@@ -47,14 +47,15 @@ pub async fn handler(
     let authorization = extract_authorization_header(&request);
     let (_metadata, extensions, req) = request.into_parts();
 
+    let id = requested_repository_id(&req.id)?;
     let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-    let id: RepositoryId = Context::from(req.id).into();
     crate::branch_guard::check_repository_mutation(id)?;
     let repository = Arc::new(RepositoryContext::new_server_context(
         immutable_store,
         mutable_store,
         id,
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
@@ -78,6 +79,13 @@ async fn repository_delete(
     extensions: &Extensions,
     authorization: Option<String>,
 ) -> Result<(), Status> {
+    // Asked before the load, so a repository the caller's grants do not reach
+    // is answered as a missing one.
+    let administration = repository_administration(authorizer, extensions, repository.id).await?;
+    if administration == RepositoryAdministration::Unreachable {
+        return Err(Status::not_found("Repository does not exist"));
+    }
+
     let Ok(data) = repository_query_id(
         repository.clone(),
         repository.id,
@@ -97,33 +105,22 @@ async fn repository_delete(
 
     let user_id = execution_context().user_id().await;
 
-    if !may_administer_repository(
-        authorizer,
-        extensions,
-        repository.id,
-        &metadata.creator,
-        &user_id,
-    )
-    .await
-    {
+    if !administration.permits(&metadata.creator, &user_id) {
         info!(
             "Repository delete refused for user {user_id}, creator {}",
             metadata.creator
         );
         return Err(Status::permission_denied("Not repository owner"));
     }
+    check_request_cancelled()?;
     registry.remove(authorization, repository.id).await?;
 
-    repository::store_name_to_id(
-        repository.clone(),
-        metadata.name.as_str(),
-        RepositoryId::default(),
-    )
-    .await
-    .filter_slow_down()?
-    .warn_map_err(|err| {
-        Status::internal(format!("Failed to delete repository name mapping: {err}"))
-    })?;
+    repository::unbind_name_to_id(repository.clone(), metadata.name.as_str(), repository.id)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!("Failed to delete repository name mapping: {err}"))
+        })?;
 
     repository::metadata_store_hash(repository.clone(), Hash::default())
         .await
@@ -132,45 +129,11 @@ async fn repository_delete(
             Status::internal(format!("Failed to delete repository metadata: {err}"))
         })?;
 
-    // Purge any branches
     // no filter_slow_down()? usage here: the repository record is already
     // torn down above, so this purge is past the point of no return. A
     // retryable status would invite a retry that only finds the repository
     // gone, leaving these keys orphaned.
-    if let Ok(mut branch_stream) = branch::list(repository.clone()).await {
-        let mut branch_list = vec![];
-        while let Some(branch) = branch_stream.next().await {
-            branch_list.push(branch);
-        }
-
-        for branch in branch_list {
-            if let Ok(branch_metadata) = branch::metadata(repository.clone(), branch).await {
-                // Delete name to ID mapping
-                let name = branch::name(&branch_metadata).unwrap_or_default();
-                if !name.is_empty() {
-                    let _ = branch::delete_name_to_id(repository.clone(), name)
-                        .await
-                        .inspect_err(|err| {
-                            debug!("Branch delete failed to remove name to ID mapping: {err}");
-                        });
-                }
-            }
-
-            // Delete the latest pointer from mutable store
-            let _ = branch::mutable_delete(repository.clone(), branch::LATEST, branch)
-                .await
-                .inspect_err(|err| {
-                    debug!("Branch delete failed to remove HEAD pointer: {err}");
-                });
-
-            // Delete the metadata pointer from mutable store
-            let _ = branch::mutable_delete(repository.clone(), branch::METADATA, branch)
-                .await
-                .inspect_err(|err| {
-                    debug!("Branch delete failed to remove metadata pointer: {err}");
-                });
-        }
-    }
+    branch::purge_mapped_branches(repository.clone()).await;
 
     info!(
         "Deleted repository {} with ID {}",

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use lore::call_delegation::run_command;
@@ -16,6 +15,7 @@ use lore::file::DEFAULT_MAX_REVISIONS;
 use lore::file::LoreFileAuditArgs;
 use lore::file::LoreFileObliterateArgs;
 use lore::interface::*;
+use lore_base::timestamp;
 use parking_lot::Mutex;
 
 use crate::cli::EventCallbackExt;
@@ -247,6 +247,17 @@ pub struct FileDiffArgs {
     #[clap(long, action, required = false)]
     diff3: bool,
 
+    #[clap(flatten)]
+    display: FileDiffDisplayArgs,
+
+    #[clap(flatten)]
+    paths: FileOptionalPathsTargetsArgs,
+}
+
+/// The flags that set how a diff command computes each file's patch.
+#[derive(Args)]
+#[group(skip)]
+pub struct FileDiffDisplayArgs {
     /// Number of unchanged context lines to show around each hunk
     #[clap(
         long,
@@ -256,18 +267,35 @@ pub struct FileDiffArgs {
         value_parser = parse_context_lines,
         allow_negative_numbers = true
     )]
-    context: u32,
+    pub context: u32,
 
     /// Treat lines that differ only in trailing whitespace as unchanged
     #[clap(long, action, required = false)]
-    ignore_space_at_eol: bool,
+    pub ignore_space_at_eol: bool,
 
     /// Collapse runs of internal whitespace to a single space before comparing
     #[clap(long, action, required = false)]
-    ignore_space_change: bool,
+    pub ignore_space_change: bool,
+}
+
+/// The flags that add each listed file's patch to the output of a diff command. The display flags
+/// require `--file-diff`.
+#[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("file_diff_display")
+        .args(["context", "ignore_space_at_eol", "ignore_space_change"])
+        .multiple(true)
+        .requires("file_diff")
+))]
+pub struct FileDiffPatchArgs {
+    /// If given, also print the patch of each listed file that has one, as `lore file diff` prints
+    /// it: two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol`
+    /// and `--ignore-space-change` need it
+    #[clap(long, action, required = false)]
+    pub file_diff: bool,
 
     #[clap(flatten)]
-    paths: FileOptionalPathsTargetsArgs,
+    pub display: FileDiffDisplayArgs,
 }
 
 #[derive(clap::ValueEnum, Clone, Default)]
@@ -316,8 +344,8 @@ pub struct FileStageArgs {
     /// `lore status --scan` followed by `lore stage`, but performed
     /// in one traversal.
     ///
-    /// Without `--scan`, directory staging stages only files already
-    /// marked dirty under that directory — mark them first with
+    /// Without `--scan` or `--force`, directory staging stages only files
+    /// already marked dirty under that directory — mark them first with
     /// `lore dirty <paths>`, or run `lore status --scan` to reconcile
     /// dirty flags across a tree. Single-file stage paths are always
     /// checked against the filesystem regardless of this flag.
@@ -362,7 +390,9 @@ pub struct FileUnstageArgs {
 
 #[derive(Args)]
 pub struct FileResetArgs {
-    /// Delete untracked files
+    /// Delete every file the revision does not hold within the view: untracked files, whatever
+    /// the ignore file says, and files the view excludes. Nested repositories stay. With
+    /// `--force` the view is not applied, and the files it excludes are restored
     #[clap(long, action)]
     purge: bool,
 
@@ -520,6 +550,18 @@ pub struct FileDirtyPathsArgs {
     /// Path to a targets file containing all the paths to all files
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    /// Mark a file the current revision holds only where its name, size, mode or modified time
+    /// changed.
+    ///
+    /// Its name as the file system spells it is compared with the name Lore holds for it, a rename
+    /// marked with `lore dirty move` included, its size and its mode with the current revision, and
+    /// its modified time with its modified-time record. A file that matches is left unmarked, and
+    /// its dirty mark is cleared unless it is staged or marked moved, or lies in a folder of a
+    /// linked repository that another link also mounts. No content is read, so a file with no
+    /// record is marked, as is each file of a FUSE instance.
+    #[clap(long, action)]
+    check_dirty: bool,
 }
 
 #[derive(Args)]
@@ -574,13 +616,13 @@ pub enum FileCommands {
     Info(FileInfoArgs),
     /// Manage metadata of a given file or directory
     Metadata(FileMetadataArgs),
-    /// Manage file dependencies
+    /// Manage file dependencies of files outside links
     Dependency(FileDependencyArgs),
     /// Stage changes for commit.
     ///
-    /// Directory paths (including `.`) stage only files already marked
-    /// dirty under that directory; clean or unmarked files are
-    /// skipped. Mark files first with `lore file dirty` (or
+    /// Without `--scan` or `--force`, directory paths (including `.`)
+    /// stage only files already marked dirty under that directory; clean
+    /// or unmarked files are skipped. Mark files first with `lore file dirty` (or
     /// `lore status --scan` to reconcile dirty flags in bulk), or
     /// pass `--scan` here to walk the filesystem and stage in one
     /// pass.
@@ -592,6 +634,11 @@ pub enum FileCommands {
     /// `--scan` walks the filesystem under the given paths, marks
     /// every detected modification/add/delete dirty, and stages them
     /// in one step.
+    ///
+    /// `--force` walks a directory path as `--scan` does and stages
+    /// everything in it but Lore's own entries, past the ignore file and
+    /// the view: unchanged files included, with the deletion of what the
+    /// working tree no longer holds, except what the view leaves out.
     Stage(FileStageArgs),
     /// Mark files as dirty so they show up in `lore status` and get
     /// picked up by directory-scoped `lore stage` (no content is read
@@ -732,13 +779,12 @@ pub fn print_metadata(
         }
         LoreMetadata::Numeric(value) => {
             if metadata.key.as_str() == metadata::TIMESTAMP
-                && let Some(timestamp) = DateTime::from_timestamp_millis(*value as i64)
+                && let Some(timestamp) = util::rfc2822_display(*value)
             {
                 println!(
-                    "{}{key:<10}:{} {}",
+                    "{}{key:<10}:{} {timestamp}",
                     CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    timestamp.to_rfc2822()
+                    anstyle::Reset
                 );
                 return;
             }
@@ -887,9 +933,9 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
         source_revision: LoreString::from(&args.source),
         target_revision: LoreString::from(&args.target),
         diff3: args.diff3 as u8,
-        context_lines: args.context,
-        ignore_whitespace_eol: args.ignore_space_at_eol as u8,
-        ignore_whitespace_inline: args.ignore_space_change as u8,
+        context_lines: args.display.context,
+        ignore_whitespace_eol: args.display.ignore_space_at_eol as u8,
+        ignore_whitespace_inline: args.display.ignore_space_change as u8,
     };
 
     let _pager = Pager::new();
@@ -898,53 +944,12 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::FileDiff(data) => {
-                // Always show unified diff patches for all actions
-                match data.action {
-                    LoreFileAction::Keep
-                    | LoreFileAction::Delete
-                    | LoreFileAction::Add
-                    | LoreFileAction::Move => {
-                        // Show patch content
-                        println!();
-                        println!(
-                            "{}{}{}",
-                            CommonStyles::HEADERS,
-                            display_path(data.path.as_str()),
-                            anstyle::Reset
-                        );
-                        let patch_str = data.patch.as_str();
-                        let patch_lines = patch_str.lines();
-                        for line in patch_lines {
-                            let style = if line.starts_with("<<<<<<<")
-                                || line.starts_with("|||||||")
-                                || line.starts_with("=======")
-                                || line.starts_with(">>>>>>>")
-                            {
-                                BranchStyles::CONFLICT
-                            } else {
-                                match line.chars().next() {
-                                    Some('+') => FileDiffStyles::ADDITIONS,
-                                    Some('-') => FileDiffStyles::DELETIONS,
-                                    None | Some(_) => FileDiffStyles::DEFAULT,
-                                }
-                            };
-                            println!("{}{}{}", style, line, anstyle::Reset);
-                        }
-                        println!();
-                    }
-                    LoreFileAction::Copy => {
-                        // Status format for Copy
-                        println!(
-                            "{}{}{} {}",
-                            FileActionStyle::from_action(data.action),
-                            data.action.as_string_short(),
-                            anstyle::Reset,
-                            display_path(data.path.as_str())
-                        );
-                    }
-                }
-            }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -954,6 +959,56 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
     ));
 
     return run_command(globals, diff_args.into(), callback) as u8;
+}
+
+/// Prints the patch of a `FileDiff` event for the file at `path`, styled by line, under the path
+/// as `display_path` gives it, and a copied file as its status line.
+pub fn print_file_diff(
+    path: &str,
+    patch: &str,
+    action: LoreFileAction,
+    display_path: &impl Fn(&str) -> String,
+) {
+    match action {
+        LoreFileAction::Keep
+        | LoreFileAction::Delete
+        | LoreFileAction::Add
+        | LoreFileAction::Move => {
+            println!();
+            println!(
+                "{}{}{}",
+                CommonStyles::HEADERS,
+                display_path(path),
+                anstyle::Reset
+            );
+            for line in patch.lines() {
+                let style = if line.starts_with("<<<<<<<")
+                    || line.starts_with("|||||||")
+                    || line.starts_with("=======")
+                    || line.starts_with(">>>>>>>")
+                {
+                    BranchStyles::CONFLICT
+                } else {
+                    match line.chars().next() {
+                        Some('+') => FileDiffStyles::ADDITIONS,
+                        Some('-') => FileDiffStyles::DELETIONS,
+                        None | Some(_) => FileDiffStyles::DEFAULT,
+                    }
+                };
+                println!("{}{}{}", style, line, anstyle::Reset);
+            }
+            println!();
+        }
+        LoreFileAction::Copy => {
+            println!(
+                "{}{}{} {}",
+                FileActionStyle::from_action(action),
+                action.as_string_short(),
+                anstyle::Reset,
+                display_path(path)
+            );
+        }
+    }
 }
 
 pub fn handle_file_hash(globals: LoreGlobalArgs, args: &FileHashArgs) -> u8 {
@@ -1259,7 +1314,10 @@ pub fn handle_file_dirty(globals: LoreGlobalArgs, args: &FileDirtyArgs) -> u8 {
             return 1;
         }
 
-        let dirty_args = LoreFileDirtyArgs { paths };
+        let dirty_args = LoreFileDirtyArgs {
+            paths,
+            check_dirty: u8::from(args.paths.check_dirty),
+        };
 
         return run_command(globals, dirty_args.into(), callback) as u8;
     }
@@ -1547,7 +1605,7 @@ pub fn handle_file_history(globals: LoreGlobalArgs, args: &FileHistoryArgs) -> u
                     print_metadata(data, None, None);
                 }
             }
-            LoreEvent::Complete(_) | LoreEvent::Error(_) if oneline => {
+            LoreEvent::Complete(_) if oneline => {
                 oneline_state.flush();
             }
             LoreEvent::Maintenance(data) => {
@@ -1571,13 +1629,12 @@ fn audit_span(line_first: u32, line_last: u32) -> String {
     }
 }
 
-/// The day a revision was committed, and `-` where it records no timestamp.
+/// The day a revision was committed, and `-` where it records no timestamp or one outside the
+/// years -9999 to 9999.
 #[lore_macro::test_pub]
-fn audit_date(timestamp: u64) -> String {
-    match DateTime::from_timestamp_millis(timestamp as i64) {
-        Some(timestamp) if timestamp.timestamp_millis() != 0 => {
-            timestamp.format("%Y-%m-%d").to_string()
-        }
+fn audit_date(millis: u64) -> String {
+    match timestamp::from_unix_millis(millis as i64) {
+        Some(time) if millis != 0 => timestamp::date(time),
         _ => "-".to_string(),
     }
 }
@@ -1850,13 +1907,6 @@ pub fn handle_file_write(globals: LoreGlobalArgs, args: &FileWriteArgs) -> u8 {
                 );
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to write file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -1900,13 +1950,6 @@ pub fn handle_file_obliterate(globals: LoreGlobalArgs, args: &FileObliterateArgs
                 }
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to obliterate file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -1968,13 +2011,6 @@ pub fn handle_file_dump(globals: LoreGlobalArgs, args: &FileDumpArgs) -> u8 {
                 );
             }
             LoreEvent::Complete(_) => {}
-            LoreEvent::Error(_data) => {
-                println!(
-                    "{}Failed to dump file{}",
-                    CommonStyles::FAILURE,
-                    anstyle::Reset
-                );
-            }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -2009,8 +2045,7 @@ pub fn handle_file_dependency_add(globals: LoreGlobalArgs, args: &FileDependency
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let add_args = dependency::LoreFileDependencyAddArgs {
         paths: LoreArray::from_vec(vec![LoreString::from(args.source.as_str())]),
@@ -2062,8 +2097,7 @@ pub fn handle_file_dependency_remove(
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let remove_args = dependency::LoreFileDependencyRemoveArgs {
         paths: LoreArray::from_vec(vec![LoreString::from(args.source.as_str())]),
@@ -2102,13 +2136,11 @@ pub fn handle_file_dependency_list(globals: LoreGlobalArgs, args: &FileDependenc
     let paths: Vec<LoreString> = args
         .paths
         .as_ref()
-        .map(|p| p.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|p| p.iter().map(|s| LoreString::from(s.as_str())).collect());
     let tags: Vec<LoreString> = args
         .tags
         .as_ref()
-        .map(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.iter().map(|s| LoreString::from(s.as_str())).collect());
 
     let list_args = dependency::LoreFileDependencyListArgs {
         paths: LoreArray::from_vec(paths),

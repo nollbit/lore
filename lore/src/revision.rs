@@ -43,7 +43,16 @@ use crate::util::path_messages;
 
 /// Arguments for committing staged changes into a new revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(commit_local)]
 pub struct LoreRevisionCommitArgs {
     /// Commit message
@@ -73,7 +82,6 @@ pub struct LoreRevisionCommitArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -88,12 +96,12 @@ pub struct LoreRevisionCommitArgs {
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the committed revision |
 /// | [`LoreEvent::RevisionCommitStats`](crate::interface::LoreEvent::RevisionCommitStats) | Emitted once when the commit finishes, with per-action file counts and fragment write/dedup/upload totals. Requires `stats >= 1` on the global arguments |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each file fragment written or deduplicated. Requires `stats >= 2` on the global arguments |
-pub async fn commit(
+pub fn commit(
     globals: LoreGlobalArgs,
     args: LoreRevisionCommitArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, commit_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, commit_local)
 }
 
 #[lore_macro::test_pub]
@@ -192,7 +200,16 @@ pub async fn commit_with_metadata(
 
 /// Arguments for amending the most recent revision's commit message.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(amend_local)]
 pub struct LoreRevisionAmendArgs {
     /// New commit message
@@ -210,7 +227,6 @@ pub struct LoreRevisionAmendArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -220,12 +236,12 @@ pub struct LoreRevisionAmendArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the amended revision details |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the amended revision |
-pub async fn amend(
+pub fn amend(
     globals: LoreGlobalArgs,
     args: LoreRevisionAmendArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, amend_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, amend_local)
 }
 
 fn amend_local(
@@ -250,7 +266,16 @@ fn amend_local(
 
 /// Arguments for retrieving metadata and file information for a revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(info_local)]
 pub struct LoreRevisionInfoArgs {
     /// Revision to get info for; empty for current
@@ -272,7 +297,6 @@ pub struct LoreRevisionInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -283,12 +307,12 @@ pub struct LoreRevisionInfoArgs {
 /// | [`LoreEvent::RevisionInfo`](crate::interface::LoreEvent::RevisionInfo) | Emitted with revision metadata (hash, branch, parents, file count, etc.) |
 /// | [`LoreEvent::RevisionInfoDelta`](crate::interface::LoreEvent::RevisionInfoDelta) | Emitted with delta information between the revision and its parent (when `delta=true`) |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata key/value of the revision (when `metadata=true`) |
-pub async fn info(
+pub fn info(
     globals: LoreGlobalArgs,
     args: LoreRevisionInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, info_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, info_local)
 }
 
 fn info_local(
@@ -308,7 +332,9 @@ fn info_local(
 
 /// Arguments for clearing all metadata from the current revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_clear_local)]
 pub struct LoreRevisionMetadataClearArgs {}
 
@@ -323,7 +349,6 @@ pub struct LoreRevisionMetadataClearArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -332,12 +357,12 @@ pub struct LoreRevisionMetadataClearArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::MetadataClearRevision`](crate::interface::LoreEvent::MetadataClearRevision) | Emitted when metadata has been cleared for the current revision |
-pub async fn metadata_clear(
+pub fn metadata_clear(
     globals: LoreGlobalArgs,
     args: LoreRevisionMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_clear_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_clear_local)
 }
 
 fn metadata_clear_local(
@@ -358,7 +383,9 @@ fn metadata_clear_local(
 
 /// Arguments for retrieving a single metadata value by key from a revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_get_local)]
 pub struct LoreRevisionMetadataGetArgs {
     /// Metadata key to look up
@@ -378,7 +405,6 @@ pub struct LoreRevisionMetadataGetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -387,12 +413,12 @@ pub struct LoreRevisionMetadataGetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted with the requested key/value for the revision |
-pub async fn metadata_get(
+pub fn metadata_get(
     globals: LoreGlobalArgs,
     args: LoreRevisionMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_get_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_get_local)
 }
 
 fn metadata_get_local(
@@ -412,7 +438,9 @@ async fn metadata_get_impl(
 
 /// Arguments for listing all metadata key/value pairs of a revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_list_local)]
 pub struct LoreRevisionMetadataListArgs {
     /// Revision to list metadata for; empty for current
@@ -430,7 +458,6 @@ pub struct LoreRevisionMetadataListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -439,12 +466,12 @@ pub struct LoreRevisionMetadataListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata key/value associated with the revision |
-pub async fn metadata_list(
+pub fn metadata_list(
     globals: LoreGlobalArgs,
     args: LoreRevisionMetadataListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_list_local)
 }
 
 fn metadata_list_local(
@@ -470,7 +497,9 @@ fn metadata_list_local(
 
 /// Arguments for setting metadata key/value pairs on the current revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(metadata_set_local)]
 pub struct LoreRevisionMetadataSetArgs {
     /// Metadata keys (parallel with `values` and `formats`)
@@ -492,15 +521,14 @@ pub struct LoreRevisionMetadataSetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
-pub async fn metadata_set(
+pub fn metadata_set(
     globals: LoreGlobalArgs,
     args: LoreRevisionMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_set_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_set_local)
 }
 
 fn metadata_set_local(
@@ -554,7 +582,16 @@ async fn metadata_set_impl(
 
 /// Arguments for retrieving the revision history of a branch or revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(history_local)]
 pub struct LoreRevisionHistoryArgs {
     /// Start from this revision; empty for current
@@ -581,7 +618,6 @@ pub struct LoreRevisionHistoryArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -591,12 +627,12 @@ pub struct LoreRevisionHistoryArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevisionHistory`](crate::interface::LoreEvent::RevisionHistory) | Emitted once with summary info before entries stream |
 /// | [`LoreEvent::RevisionHistoryEntry`](crate::interface::LoreEvent::RevisionHistoryEntry) | Emitted for each revision in the history |
-pub async fn history(
+pub fn history(
     globals: LoreGlobalArgs,
     args: LoreRevisionHistoryArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, history_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, history_local)
 }
 
 fn history_local(
@@ -618,7 +654,16 @@ fn history_local(
 
 /// Arguments for restoring the current branch to a previously synced revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(restore_local)]
 pub struct LoreRevisionRestoreArgs {
     /// Commit message for the restored revision
@@ -636,7 +681,6 @@ pub struct LoreRevisionRestoreArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -662,12 +706,12 @@ pub struct LoreRevisionRestoreArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed restored revision |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the restored revision |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each fragment written during restore commit |
-pub async fn restore(
+pub fn restore(
     globals: LoreGlobalArgs,
     args: LoreRevisionRestoreArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, restore_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, restore_local)
 }
 
 fn restore_local(
@@ -691,7 +735,16 @@ fn restore_local(
 
 /// Arguments for synchronizing the working directory to a target revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(sync_local)]
 pub struct LoreRevisionSyncArgs {
     /// Revision to synchronize to; empty for branch tip
@@ -700,7 +753,8 @@ pub struct LoreRevisionSyncArgs {
     pub forward_changes: u8,
     /// Reset local modified files to match the incoming revision
     pub reset: u8,
-    /// Root files for dependency-based selective sync
+    /// Root files for dependency-based selective sync. A root file inside a link is skipped, and
+    /// error code 9 (not supported) is returned when every root file is.
     pub root_files: LoreArray<LoreString>,
     /// Tags to filter dependencies by during resolution
     pub dependency_tags: LoreArray<LoreString>,
@@ -724,7 +778,6 @@ pub struct LoreRevisionSyncArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -758,12 +811,12 @@ pub struct LoreRevisionSyncArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed merge revision details |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the auto-merge commit |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each file fragment written or deduplicated during auto-merge commit |
-pub async fn sync(
+pub fn sync(
     globals: LoreGlobalArgs,
     args: LoreRevisionSyncArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, sync_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, sync_local)
 }
 
 fn sync_local(
@@ -819,7 +872,16 @@ fn sync_local(
 
 /// Arguments for bisecting the revision range between two revisions.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(bisect_local)]
 pub struct LoreRevisionBisectArgs {
     /// Starting (known-good) revision of the bisect range
@@ -840,7 +902,6 @@ pub struct LoreRevisionBisectArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -860,12 +921,12 @@ pub struct LoreRevisionBisectArgs {
 /// | [`LoreEvent::RevisionSyncRevision`](crate::interface::LoreEvent::RevisionSyncRevision) | Emitted once at the end with the resulting revision |
 /// | [`LoreEvent::RevisionResolve`](crate::interface::LoreEvent::RevisionResolve) | Emitted when resolving a revision |
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by view or ignore filters |
-pub async fn bisect(
+pub fn bisect(
     globals: LoreGlobalArgs,
     args: LoreRevisionBisectArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, bisect_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, bisect_local)
 }
 
 fn bisect_local(
@@ -890,7 +951,16 @@ fn bisect_local(
 
 /// Arguments for finding revisions by metadata or revision number.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(find_local)]
 pub struct LoreRevisionFindArgs {
     /// Metadata key to search for; non-empty selects key/value search
@@ -912,7 +982,6 @@ pub struct LoreRevisionFindArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -921,12 +990,12 @@ pub struct LoreRevisionFindArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RevisionFind`](crate::interface::LoreEvent::RevisionFind) | Emitted for each matching revision found (exact or partial match) |
-pub async fn find(
+pub fn find(
     globals: LoreGlobalArgs,
     args: LoreRevisionFindArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, find_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, find_local)
 }
 
 pub fn find_local(
@@ -958,7 +1027,9 @@ async fn find_impl(
 
 /// Arguments for computing file-level differences between two revisions.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(diff_local)]
 pub struct LoreRevisionDiffArgs {
     /// Source revision to diff from
@@ -967,6 +1038,14 @@ pub struct LoreRevisionDiffArgs {
     pub revision_target: LoreString,
     /// Repository-relative paths to restrict the diff to; empty for all
     pub paths: LoreArray<LoreString>,
+    /// Send each listed file's patch, where it has one, after the file's event
+    pub file_diff: u8,
+    /// Number of unchanged context lines per unified-diff hunk
+    pub context_lines: u32,
+    /// Treat lines that differ only in trailing whitespace as equal
+    pub ignore_whitespace_eol: u8,
+    /// Collapse runs of internal whitespace to a single space for comparison
+    pub ignore_whitespace_inline: u8,
 }
 
 /// Computes the file-level differences between two revisions.
@@ -980,7 +1059,6 @@ pub struct LoreRevisionDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -989,13 +1067,14 @@ pub struct LoreRevisionDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RevisionDiffFile`](crate::interface::LoreEvent::RevisionDiffFile) | Emitted for each file that differs between the two revisions |
+/// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted after a file's `RevisionDiffFile` event with its patch, when `file_diff` is set and the file has a patch |
 /// | [`LoreEvent::RevisionResolve`](crate::interface::LoreEvent::RevisionResolve) | Emitted when resolving a revision number |
-pub async fn diff(
+pub fn diff(
     globals: LoreGlobalArgs,
     args: LoreRevisionDiffArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, diff_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, diff_local)
 }
 
 fn diff_local(
@@ -1006,49 +1085,93 @@ fn diff_local(
     repository_call_read(globals, callback, args, diff, diff_impl)
 }
 
-async fn diff_impl(
+/// Diffs the revisions `args` names, with patches where its `file_diff` is set. An empty target is
+/// the current revision.
+///
+/// Takes `args` apart before building the future, which holds only the fields it reads. Not an
+/// `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn diff_impl(
     repository: Arc<RepositoryContext>,
     args: LoreRevisionDiffArgs,
-) -> Result<(), revision::diff::DiffError> {
-    let paths = if !args.paths.is_empty() {
-        Some(
-            convert_user_paths(repository.require_path()?, args.paths)
-                .forward::<revision::diff::DiffError>("invalid path argument")?,
+) -> impl Future<Output = Result<(), revision::diff::DiffError>> {
+    let LoreRevisionDiffArgs {
+        revision_source,
+        revision_target,
+        paths,
+        file_diff,
+        context_lines,
+        ignore_whitespace_eol,
+        ignore_whitespace_inline,
+    } = args;
+    let options = (file_diff != 0).then(|| {
+        crate::file::diff_options(
+            context_lines,
+            ignore_whitespace_eol,
+            ignore_whitespace_inline,
         )
-    } else {
-        None
-    };
+    });
+    async move {
+        let paths = if !paths.is_empty() {
+            Some(
+                convert_user_paths(repository.require_path()?, paths)
+                    .forward::<revision::diff::DiffError>("invalid path argument")?,
+            )
+        } else {
+            None
+        };
 
-    let source_hash = revision::resolve_boxed(
-        repository.clone(),
-        args.revision_source.as_str(),
-        execution_context().globals().search_location(),
-    )
-    .await
-    .forward::<revision::diff::DiffError>("invalid revision")?;
-
-    // No target provided, use current revision
-    let target_hash = if args.revision_target.is_empty() {
-        lore_revision::instance::load_current_anchor_boxed(&repository)
-            .await
-            .map(|(revision, _branch)| revision)
-            .unwrap_or_default()
-    } else {
-        revision::resolve_boxed(
+        let source_hash = revision::resolve_boxed(
             repository.clone(),
-            args.revision_target.as_str(),
+            revision_source.as_str(),
             execution_context().globals().search_location(),
         )
         .await
-        .forward::<revision::diff::DiffError>("invalid revision")?
-    };
+        .forward::<revision::diff::DiffError>("invalid revision")?;
 
-    lore_revision::revision::diff::diff_boxed(repository, source_hash, target_hash, paths).await
+        let target_hash = if revision_target.is_empty() {
+            lore_revision::instance::load_current_anchor_boxed(&repository)
+                .await
+                .map_or_default(|(revision, _branch)| revision)
+        } else {
+            revision::resolve_boxed(
+                repository.clone(),
+                revision_target.as_str(),
+                execution_context().globals().search_location(),
+            )
+            .await
+            .forward::<revision::diff::DiffError>("invalid revision")?
+        };
+
+        match options {
+            Some(options) => {
+                lore_revision::revision::diff::diff_with_patches_boxed(
+                    repository,
+                    source_hash,
+                    target_hash,
+                    paths,
+                    options,
+                )
+                .await
+            }
+            None => {
+                lore_revision::revision::diff::diff_boxed(
+                    repository,
+                    source_hash,
+                    target_hash,
+                    paths,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// Arguments for cherry-picking a revision onto the current branch.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_local)]
 pub struct LoreRevisionCherryPickArgs {
     /// Revision to cherry pick
@@ -1075,7 +1198,6 @@ pub struct LoreRevisionCherryPickArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1100,12 +1222,12 @@ pub struct LoreRevisionCherryPickArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed cherry-pick revision |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the auto-commit |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each fragment written during auto-commit |
-pub async fn cherry_pick(
+pub fn cherry_pick(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_local)
 }
 
 fn cherry_pick_local(
@@ -1146,16 +1268,18 @@ fn cherry_pick_local(
 
 /// Arguments for aborting a cherry-pick operation in progress.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_abort_local)]
 pub struct LoreRevisionCherryPickAbortArgs {}
 
-pub async fn cherry_pick_abort(
+pub fn cherry_pick_abort(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickAbortArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_abort_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_abort_local)
 }
 
 fn cherry_pick_abort_local(
@@ -1174,19 +1298,21 @@ fn cherry_pick_abort_local(
 
 /// Arguments for marking cherry-pick paths as unresolved again.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_unresolve_local)]
 pub struct LoreRevisionCherryPickUnresolveArgs {
     /// Repository-relative paths to mark unresolved
     pub paths: LoreArray<LoreString>,
 }
 
-pub async fn cherry_pick_unresolve(
+pub fn cherry_pick_unresolve(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickUnresolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_unresolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_unresolve_local)
 }
 
 fn cherry_pick_unresolve_local(
@@ -1207,19 +1333,21 @@ fn cherry_pick_unresolve_local(
 
 /// Arguments for restarting cherry-pick conflict resolution for paths.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_restart_local)]
 pub struct LoreRevisionCherryPickRestartArgs {
     /// Repository-relative paths to re-materialize for resolution
     pub paths: LoreArray<LoreString>,
 }
 
-pub async fn cherry_pick_restart(
+pub fn cherry_pick_restart(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickRestartArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_restart_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_restart_local)
 }
 
 fn cherry_pick_restart_local(
@@ -1240,19 +1368,21 @@ fn cherry_pick_restart_local(
 
 /// Arguments for marking cherry-pick conflicts as resolved for paths.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_resolve_local)]
 pub struct LoreRevisionCherryPickResolveArgs {
     /// Repository-relative paths to mark resolved
     pub paths: LoreArray<LoreString>,
 }
 
-pub async fn cherry_pick_resolve(
+pub fn cherry_pick_resolve(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickResolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_resolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_resolve_local)
 }
 
 fn cherry_pick_resolve_local(
@@ -1273,19 +1403,21 @@ fn cherry_pick_resolve_local(
 
 /// Arguments for resolving cherry-pick conflicts by keeping the "mine" version.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_resolve_mine_local)]
 pub struct LoreRevisionCherryPickResolveMineArgs {
     /// Repository-relative paths to resolve in favor of "mine"
     pub paths: LoreArray<LoreString>,
 }
 
-pub async fn cherry_pick_resolve_mine(
+pub fn cherry_pick_resolve_mine(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickResolveMineArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_resolve_mine_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_resolve_mine_local)
 }
 
 fn cherry_pick_resolve_mine_local(
@@ -1308,19 +1440,21 @@ fn cherry_pick_resolve_mine_local(
 
 /// Arguments for resolving cherry-pick conflicts by keeping the "theirs" version.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(cherry_pick_resolve_theirs_local)]
 pub struct LoreRevisionCherryPickResolveTheirsArgs {
     /// Repository-relative paths to resolve in favor of "theirs"
     pub paths: LoreArray<LoreString>,
 }
 
-pub async fn cherry_pick_resolve_theirs(
+pub fn cherry_pick_resolve_theirs(
     globals: LoreGlobalArgs,
     args: LoreRevisionCherryPickResolveTheirsArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, cherry_pick_resolve_theirs_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, cherry_pick_resolve_theirs_local)
 }
 
 fn cherry_pick_resolve_theirs_local(
@@ -1343,7 +1477,9 @@ fn cherry_pick_resolve_theirs_local(
 
 /// Arguments for reverting the working directory to a specified revision.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_local)]
 pub struct LoreRevisionRevertArgs {
     /// Revision to revert
@@ -1365,7 +1501,6 @@ pub struct LoreRevisionRevertArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1390,12 +1525,12 @@ pub struct LoreRevisionRevertArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed revert revision |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the auto-commit |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each fragment written during auto-commit |
-pub async fn revert(
+pub fn revert(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_local)
 }
 
 pub fn revert_local(
@@ -1429,7 +1564,9 @@ pub fn revert_local(
 
 /// Arguments for aborting a revert operation in progress.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_abort_local)]
 pub struct LoreRevisionRevertAbortArgs {}
 
@@ -1444,7 +1581,6 @@ pub struct LoreRevisionRevertAbortArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1455,12 +1591,12 @@ pub struct LoreRevisionRevertAbortArgs {}
 /// | [`LoreEvent::RevertAbortBegin`](crate::interface::LoreEvent::RevertAbortBegin) | Emitted when revert abort begins |
 /// | [`LoreEvent::RevertAbortEnd`](crate::interface::LoreEvent::RevertAbortEnd) | Emitted when revert abort completes |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization while reverting |
-pub async fn revert_abort(
+pub fn revert_abort(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertAbortArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_abort_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_abort_local)
 }
 
 fn revert_abort_local(
@@ -1479,7 +1615,9 @@ fn revert_abort_local(
 
 /// Arguments for marking revert paths as unresolved again.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_unresolve_local)]
 pub struct LoreRevisionRevertUnresolveArgs {
     /// Repository-relative paths to mark unresolved
@@ -1497,7 +1635,6 @@ pub struct LoreRevisionRevertUnresolveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1507,12 +1644,12 @@ pub struct LoreRevisionRevertUnresolveArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevertUnresolveFile`](crate::interface::LoreEvent::RevertUnresolveFile) | Emitted for each file marked as unresolved |
 /// | [`LoreEvent::RevertUnresolveRevision`](crate::interface::LoreEvent::RevertUnresolveRevision) | Emitted with the updated staged revision after unresolve completes |
-pub async fn revert_unresolve(
+pub fn revert_unresolve(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertUnresolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_unresolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_unresolve_local)
 }
 
 fn revert_unresolve_local(
@@ -1533,7 +1670,9 @@ fn revert_unresolve_local(
 
 /// Arguments for restarting revert conflict resolution for paths.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_restart_local)]
 pub struct LoreRevisionRevertRestartArgs {
     /// Repository-relative paths to re-materialize for resolution
@@ -1551,7 +1690,6 @@ pub struct LoreRevisionRevertRestartArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1562,12 +1700,12 @@ pub struct LoreRevisionRevertRestartArgs {
 /// | [`LoreEvent::RevertConflictFile`](crate::interface::LoreEvent::RevertConflictFile) | Emitted for each file with a remaining revert conflict |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization |
 /// | [`LoreEvent::RevisionSyncFile`](crate::interface::LoreEvent::RevisionSyncFile) | Emitted for each file re-materialized during restart |
-pub async fn revert_restart(
+pub fn revert_restart(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertRestartArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_restart_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_restart_local)
 }
 
 fn revert_restart_local(
@@ -1588,7 +1726,9 @@ fn revert_restart_local(
 
 /// Arguments for marking revert conflicts as resolved for paths.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_resolve_local)]
 pub struct LoreRevisionRevertResolveArgs {
     /// Repository-relative paths to mark resolved
@@ -1606,7 +1746,6 @@ pub struct LoreRevisionRevertResolveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1616,12 +1755,12 @@ pub struct LoreRevisionRevertResolveArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevertResolveFile`](crate::interface::LoreEvent::RevertResolveFile) | Emitted for each file that was marked as resolved |
 /// | [`LoreEvent::RevertResolveRevision`](crate::interface::LoreEvent::RevertResolveRevision) | Emitted with the updated staged revision after resolve completes |
-pub async fn revert_resolve(
+pub fn revert_resolve(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertResolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_resolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_resolve_local)
 }
 
 fn revert_resolve_local(
@@ -1642,7 +1781,9 @@ fn revert_resolve_local(
 
 /// Arguments for resolving revert conflicts by keeping the "mine" version.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_resolve_mine_local)]
 pub struct LoreRevisionRevertResolveMineArgs {
     /// Repository-relative paths to resolve in favor of "mine"
@@ -1660,7 +1801,6 @@ pub struct LoreRevisionRevertResolveMineArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1670,12 +1810,12 @@ pub struct LoreRevisionRevertResolveMineArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevertResolveFile`](crate::interface::LoreEvent::RevertResolveFile) | Emitted for each file resolved by keeping "mine" |
 /// | [`LoreEvent::RevertResolveRevision`](crate::interface::LoreEvent::RevertResolveRevision) | Emitted with the updated staged revision after resolve completes |
-pub async fn revert_resolve_mine(
+pub fn revert_resolve_mine(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertResolveMineArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_resolve_mine_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_resolve_mine_local)
 }
 
 fn revert_resolve_mine_local(
@@ -1698,7 +1838,9 @@ fn revert_resolve_mine_local(
 
 /// Arguments for resolving revert conflicts by keeping the "theirs" version.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(revert_resolve_theirs_local)]
 pub struct LoreRevisionRevertResolveTheirsArgs {
     /// Repository-relative paths to resolve in favor of "theirs"
@@ -1716,7 +1858,6 @@ pub struct LoreRevisionRevertResolveTheirsArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1726,12 +1867,12 @@ pub struct LoreRevisionRevertResolveTheirsArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RevertResolveFile`](crate::interface::LoreEvent::RevertResolveFile) | Emitted for each file resolved by keeping "theirs" |
 /// | [`LoreEvent::RevertResolveRevision`](crate::interface::LoreEvent::RevertResolveRevision) | Emitted with the updated staged revision after resolve completes |
-pub async fn revert_resolve_theirs(
+pub fn revert_resolve_theirs(
     globals: LoreGlobalArgs,
     args: LoreRevisionRevertResolveTheirsArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, revert_resolve_theirs_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, revert_resolve_theirs_local)
 }
 
 fn revert_resolve_theirs_local(

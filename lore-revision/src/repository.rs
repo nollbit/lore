@@ -12,6 +12,8 @@ pub mod dump;
 pub mod info;
 pub mod list;
 pub mod prefetch;
+pub mod reference;
+pub mod rename;
 pub mod status;
 pub mod store;
 pub mod verify;
@@ -28,6 +30,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -48,18 +51,20 @@ use crate::branch;
 use crate::branch::BranchLatestStatus;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::filter;
 use crate::filter::Filter;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemProvider;
+use crate::fs::filesystem_provider::with_operation;
+use crate::fs::mount_manager::MountRecord;
+use crate::fs::mount_manager_state::MountManagerState;
 use crate::fs::os::OsFilesystem;
-use crate::fs::swfs::mount_manager_state::MountManagerState;
 use crate::global::GlobalConfig;
+use crate::global::external_dir::create_external_dir;
+use crate::global::external_dir::resolve::resolve;
 use crate::hash;
 use crate::instance::InstanceId;
 use crate::interface::LoreBranchLocation;
-use crate::interface::LoreError;
 use crate::interface::LoreGlobalArgs;
 use crate::interface::LoreString;
 use crate::layer;
@@ -72,10 +77,12 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::metadata::Metadata;
 use crate::protocol;
+use crate::protocol::RemoteEndpoint;
 use crate::protocol::RemoteFuture;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
+use crate::shared_store::get_shared_store_for_repo;
 use crate::shared_store::get_shared_store_path_for_repo;
 use crate::state;
 use crate::state::CanReadRepository;
@@ -83,6 +90,7 @@ use crate::state::allow_all_repositories;
 use crate::store::ImmutableStore;
 use crate::store::KeyType;
 use crate::store::MutableStore;
+use crate::store::ReadConsistency;
 use crate::store::immutable::ImmutableStoreCreateOptions;
 use crate::store::immutable::ImmutableStoreSettings;
 use crate::util;
@@ -92,7 +100,7 @@ use crate::util::path::make_absolute;
 
 /// Details of the branch involved in a branch switch.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchSwitchData {
     /// Branch identifier.
@@ -131,7 +139,7 @@ impl LoreBranchSwitchData {
 
 /// Data for the event emitted when a branch switch starts.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchSwitchBeginEventData {
     /// Details of the branch being switched to.
@@ -140,7 +148,7 @@ pub struct LoreBranchSwitchBeginEventData {
 
 /// Data for the event emitted when a branch switch finishes.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchSwitchEndEventData {
     /// Details of the branch that was switched to.
@@ -149,7 +157,7 @@ pub struct LoreBranchSwitchEndEventData {
 
 /// Data for the event emitted when a repository dump starts.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryDumpBeginEventData {
     /// Repository identifier.
@@ -160,7 +168,9 @@ pub struct LoreRepositoryDumpBeginEventData {
 
 /// Data for the event emitted when a repository dump finishes.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryDumpEndEventData {
     /// Placeholder field. The event carries no data.
@@ -169,7 +179,7 @@ pub struct LoreRepositoryDumpEndEventData {
 
 /// Data for the event emitted when a repository configuration value is read.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryConfigGetEventData {
     /// Configuration key.
@@ -187,11 +197,14 @@ pub struct RepositoryConfig {
     pub store: Option<StoreConfig>,
     pub file: Option<FileConfig>,
     pub vfs: Option<VfsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncConfig>,
 }
 
 impl RepositoryConfig {
     pub fn validate(&self) -> Result<(), RepositoryError> {
-        if self.is_swfs()
+        let vfs = self.vfs_type();
+        if vfs.is_virtual()
             && !matches!(
                 self.shared_store_to_use.as_ref(),
                 Some(SharedStoreToUseConfig {
@@ -200,17 +213,28 @@ impl RepositoryConfig {
                 })
             )
         {
-            return Err(RepositoryError::internal(
-                "Using SWFS without using a shared store",
-            ));
+            return Err(RepositoryError::internal(format!(
+                "Using the {vfs} VFS without a shared store"
+            )));
         }
         Ok(())
     }
 
-    pub fn is_swfs(&self) -> bool {
+    /// The VFS serving the instance's working tree. A config without a `[vfs]` section names
+    /// none, which is what [`VfsType::None`] says, not a fallback.
+    pub fn vfs_type(&self) -> VfsType {
         self.vfs
             .as_ref()
-            .is_some_and(|vfs_config| vfs_config.vfs_type.is_swfs())
+            .map_or(VfsType::None, |vfs_config| vfs_config.vfs_type)
+    }
+
+    /// The time a virtual clone's files show where no swap has recorded one: the config's, or now
+    /// where the config holds none.
+    pub fn vfs_base_time(&self) -> u64 {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs_config| vfs_config.base_time)
+            .unwrap_or_else(util::time::timestamp)
     }
 }
 
@@ -221,27 +245,46 @@ pub struct StoreConfig {
     pub max_size: Option<usize>,
     pub compaction_delay: Option<usize>,
     pub verify_write: Option<bool>,
+    /// Keep the content of files commands fetch from the remote, and of those they write, in the
+    /// store. Instances that share a store with others want this, so a second instance at the same
+    /// revision reads content locally rather than fetching all of it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_payloads: Option<bool>,
 }
 
 impl StoreConfig {
-    #[lore_macro::test_pub]
-    fn client_default() -> Self {
+    /// The limits and delays a new instance's config and a new shared store's config hold.
+    pub fn client_default() -> Self {
         StoreConfig {
             max_capacity: Some(2_000_000),
             eviction_delay: Some(30),
             max_size: Some(10 * 1024 * 1024 * 1024),
             compaction_delay: Some(50),
             verify_write: None,
+            cache_payloads: None,
         }
     }
 
-    pub fn global_default() -> Self {
+    /// [`Self::client_default`], with `max_capacity` fragments and `max_size` bytes in place of the
+    /// default limits where they are not 0.
+    pub fn client_default_with_limits(max_capacity: u64, max_size: u64) -> Self {
         StoreConfig {
-            max_capacity: Some(2_000_000),
-            eviction_delay: Some(30),
-            max_size: Some(10 * 1024 * 1024 * 1024),
-            compaction_delay: Some(50),
-            verify_write: None,
+            max_capacity: (max_capacity != 0).then_some(max_capacity as usize),
+            max_size: (max_size != 0).then_some(max_size as usize),
+            ..StoreConfig::default()
+        }
+        .with_default_limits()
+    }
+
+    /// This config, with the limits and delays it leaves out taken from [`Self::client_default`].
+    pub fn with_default_limits(&self) -> Self {
+        let default = Self::client_default();
+        StoreConfig {
+            max_capacity: self.max_capacity.or(default.max_capacity),
+            eviction_delay: self.eviction_delay.or(default.eviction_delay),
+            max_size: self.max_size.or(default.max_size),
+            compaction_delay: self.compaction_delay.or(default.compaction_delay),
+            ..self.clone()
         }
     }
 
@@ -250,29 +293,40 @@ impl StoreConfig {
             max_capacity: Some(self.max_capacity.unwrap_or_default()),
             eviction_delay: Some(
                 self.eviction_delay
-                    .map(|sec| Duration::from_secs(sec as u64))
-                    .unwrap_or_default(),
+                    .map_or_default(|sec| Duration::from_secs(sec as u64)),
             ),
             max_size: Some(self.max_size.unwrap_or_default()),
             compaction_delay: Some(
                 self.compaction_delay
-                    .map(|sec| Duration::from_secs(sec as u64))
-                    .unwrap_or_default(),
+                    .map_or_default(|sec| Duration::from_secs(sec as u64)),
             ),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsType {
     #[default]
     None,
     Swfs,
+    Fuse,
+}
+
+impl std::fmt::Display for VfsType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            VfsType::None => "none",
+            VfsType::Swfs => "swfs",
+            VfsType::Fuse => "fuse",
+        })
+    }
 }
 
 impl VfsType {
-    pub fn is_swfs(&self) -> bool {
-        matches!(self, VfsType::Swfs)
+    /// Whether the working tree is a mount the service makes, SWFS or FUSE, whose `.lore`
+    /// directory lives outside it, rather than a plain directory.
+    pub fn is_virtual(self) -> bool {
+        matches!(self, VfsType::Swfs | VfsType::Fuse)
     }
 }
 
@@ -282,6 +336,8 @@ pub enum VfsConfigError {}
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct VfsConfig {
     pub vfs_type: VfsType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_time: Option<u64>,
 }
 
 /// Decides whether the automatic incremental background GC (evictor + compactor) is
@@ -326,6 +382,15 @@ impl Default for FileConfig {
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
+pub struct SyncConfig {
+    /// Fetch every tree block and name table of the target in bulk before a sync walks it,
+    /// rather than each as the walk reaches it. It fetches the whole tree whatever the view, so
+    /// it suits instances whose syncs walk most of a large tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch_tree: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct SharedStoreToUseConfig {
     #[serde(alias = "use_global_store")]
     pub use_shared_store: Option<bool>,
@@ -342,7 +407,17 @@ pub struct SharedStoreToUseConfig {
 /// `use_shared_store_automatically` setting, as callers have always relied on. `Disabled` exists
 /// because that inherited setting is otherwise unconditional: without it, a caller on a machine
 /// that opts in automatically has no way to ask for a repository backed by its own store.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, bitcode::Encode, bitcode::Decode)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Debug,
+    Default,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub enum LoreSharedStoreMode {
     /// Follow the machine's `use_shared_store_automatically` global setting.
     #[default]
@@ -354,6 +429,25 @@ pub enum LoreSharedStoreMode {
 }
 
 lore_base::carries_no_text!(LoreSharedStoreMode);
+
+impl LoreSharedStoreMode {
+    /// The mode a repository whose working tree `vfs` serves is made with. A virtual one always
+    /// uses a shared store: an SWFS instance keeps its content there, and the service finds the
+    /// FUSE instances it mounts through the shared stores when it starts. So
+    /// [`Inherit`](Self::Inherit) enables one for it, and [`Disabled`](Self::Disabled) is refused.
+    pub fn for_vfs(self, vfs: VfsType) -> Result<Self, InvalidArguments> {
+        match self {
+            _ if !vfs.is_virtual() => Ok(self),
+            Self::Disabled => Err(InvalidArguments {
+                reason: format!(
+                    "An instance with the {vfs} VFS always uses a shared store, so it can't be \
+                     made with the shared store disabled"
+                ),
+            }),
+            Self::Inherit | Self::Enabled => Ok(Self::Enabled),
+        }
+    }
+}
 
 impl SharedStoreToUseConfig {
     pub fn from_api_args(
@@ -390,6 +484,10 @@ pub struct RepositoryRuntimeSettings {
     pub disable_cache: AtomicBool,
     /// Write directly to target file instead of write to temporary file + move
     pub direct_file_write: AtomicBool,
+    /// Write every file at its own path, with no temporary file, whatever `direct_file_write` says
+    pub write_in_place: AtomicBool,
+    /// Prefetch a sync target's tree in bulk, from `[sync] prefetch_tree`
+    pub prefetch_tree: AtomicBool,
 }
 
 impl Default for RepositoryRuntimeSettings {
@@ -398,6 +496,8 @@ impl Default for RepositoryRuntimeSettings {
             disable_upload: AtomicBool::new(true),
             disable_cache: AtomicBool::new(true),
             direct_file_write: AtomicBool::new(false),
+            write_in_place: AtomicBool::new(false),
+            prefetch_tree: AtomicBool::new(false),
         }
     }
 }
@@ -408,6 +508,8 @@ impl Clone for RepositoryRuntimeSettings {
             disable_upload: AtomicBool::new(self.disable_upload.load(Ordering::Relaxed)),
             disable_cache: AtomicBool::new(self.disable_cache.load(Ordering::Relaxed)),
             direct_file_write: AtomicBool::new(self.direct_file_write.load(Ordering::Relaxed)),
+            write_in_place: AtomicBool::new(self.write_in_place.load(Ordering::Relaxed)),
+            prefetch_tree: AtomicBool::new(self.prefetch_tree.load(Ordering::Relaxed)),
         }
     }
 
@@ -422,6 +524,14 @@ impl Clone for RepositoryRuntimeSettings {
         );
         self.direct_file_write.store(
             source.direct_file_write.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.write_in_place.store(
+            source.write_in_place.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.prefetch_tree.store(
+            source.prefetch_tree.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
     }
@@ -469,6 +579,16 @@ impl RepositoryWriteToken {
         Self::Client(Arc::new(guard))
     }
 
+    /// Takes the per-path write mutex [`Self::acquire`] takes, without waiting, and wraps the
+    /// guard in a fresh client token. `None` while another in-process writer on this path holds
+    /// it.
+    pub fn try_acquire(path: &Path) -> Option<Self> {
+        let guard = write_token::write_mutex_for_path(path)
+            .try_lock_owned()
+            .ok()?;
+        Some(Self::Client(Arc::new(guard)))
+    }
+
     /// Mint a server token. No mutex is taken — the server relies on the
     /// storage layer's per-bucket `RwLock`s for concurrency.
     ///
@@ -498,11 +618,11 @@ impl RepositoryWriteToken {
     /// share.
     ///
     /// Safe to expose: `share` does not circumvent the mutex (the guard is
-    /// still held exactly once, just refcounted) and `acquire` is still the
-    /// only way to mint a fresh client token. The intended uses are clone's
-    /// multi-context setup and integration tests that mint a single token
-    /// and hand siblings to the setup context(s) plus the final test
-    /// context.
+    /// still held exactly once, just refcounted) and `acquire` and
+    /// `try_acquire` are the only ways to mint a fresh client token. The
+    /// intended uses are the multi-context setup of `lore clone` and integration tests
+    /// that mint a single token and hand siblings to the setup context(s)
+    /// plus the final test context.
     pub fn share(&self) -> Self {
         match self {
             Self::Client(guard) => Self::Client(guard.clone()),
@@ -536,16 +656,18 @@ const INTERNAL_SERVER_CONTEXT: InternalServerContext = InternalServerContext;
 
 /// State machine for the remote connection. Lives behind `Arc<RwLock<_>>` so related
 /// contexts (e.g. filter views) can share the same underlying connection state while
-/// link/layer contexts build their own against a freshly-connected module.
+/// link/layer contexts each connect to their module.
 #[lore_macro::test_pub]
 pub(crate) enum RemoteState {
     /// No remote configured, or globals set offline — permanent terminal state.
     Offline,
     /// Connection attempt in flight; awaiters poll the shared future.
     Pending(RemoteFuture),
-    /// Connection established.
+    /// Connection established. [`RepositoryContext::reconnect_if_lost`] replaces one that went
+    /// stale.
     Connected(Arc<Connection>),
-    /// Connection attempt failed; terminal state for this context.
+    /// Connection attempt failed. Terminal, except that
+    /// [`RepositoryContext::reconnect_if_lost`] arms a connect in its place.
     Failed(ProtocolError),
 }
 
@@ -600,6 +722,51 @@ pub enum MountKind {
     Layer,
 }
 
+impl MountKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Layer => "layer",
+        }
+    }
+
+    /// The refusal of a mount of this kind at `path` that overlaps a mount of the other kind at
+    /// `existing_path`.
+    pub(crate) fn overlap(self, path: &str, existing_path: &str) -> InvalidArguments {
+        let existing = match self {
+            Self::Link => Self::Layer,
+            Self::Layer => Self::Link,
+        }
+        .name();
+        let existing_path = crate::link::display_path(existing_path);
+        InvalidArguments {
+            reason: format!(
+                "{} mount {} overlaps the {existing} mounted at {existing_path}; pick a path that \
+                 neither contains nor sits inside it, or remove it first with `lore {existing} \
+                 remove {existing_path}`",
+                self.name(),
+                crate::link::display_path(path),
+            ),
+        }
+    }
+}
+
+/// How the reads that take their options from a [`RepositoryContext`]
+/// ([`read_options_from_repository`](crate::immutable::read_options_from_repository)) use the
+/// local store.
+#[lore_macro::test_pub]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalReads {
+    /// The local store first, a failed local read taken as a miss.
+    Probe,
+    /// Not the local store: nothing is read from it or stored in it
+    /// ([`RepositoryContext::reading_remote_only`]).
+    Skip,
+    /// The local store first, a failed local read reported as an error where no remote is in
+    /// reach ([`RepositoryContext::strict_local_reads`]).
+    Strict,
+}
+
 #[lore_macro::test_pub]
 pub struct RepositoryContext {
     /// Working-tree path for this repository. `None` for path-less contexts
@@ -617,14 +784,18 @@ pub struct RepositoryContext {
     pub instance_id: crate::instance::InstanceId,
     remote: Arc<tokio::sync::RwLock<RemoteState>>,
     pub filter: Arc<Filter>,
-    /// Defaults to allowing every repository; server handlers replace it with
-    /// the requester's authorization.
+    /// Which linked repositories a walk may descend into; every context derived from this one keeps
+    /// it. A client reads everything, as the server authorizes its reads; a server context takes
+    /// one at construction, so none is permissive by default.
     link_read: CanReadRepository,
     settings: RepositoryRuntimeSettings,
     /// How this context was mounted, or `None` where it stands on its own.
     mount: Option<MountKind>,
     write_token: Option<RepositoryWriteToken>,
     repo_lock: Option<Arc<RepositoryLock>>,
+    /// The modified-time records of an instance whose stores are in memory, kept beside them
+    /// ([`InMemoryStores`]), in place of [`Self::repo_lock`]'s.
+    memory_records: Option<Arc<crate::records::InstanceRecords>>,
     /// Store claims this context holds that [`Self::repo_lock`]'s holder does not.
     ///
     /// `None` when this context created that holder, or has no claims of its own. A
@@ -633,14 +804,27 @@ pub struct RepositoryContext {
     /// using. Shared, as the holder is, with the contexts derived from this one and with
     /// the flush this context spawns when its command ends.
     own_stores: Option<Arc<lore_storage::local::store_lock::StoreHold>>,
+    /// The hold on the immutable store's background index writes, for a command that leaves them
+    /// until it ends ([`crate::interface::LoreGlobalArgs::no_background_flush`]). Shared, as
+    /// [`Self::own_stores`] is, with the contexts derived from this one and with the flush this
+    /// context spawns when its command ends, which drops it once the stores are flushed.
+    background_flush: Option<Arc<lore_storage::local::immutable_store::BackgroundFlushHold>>,
     /// The storage session pool this repository's reads and writes take sessions from,
     /// resolved on first use, and resolved again for a call under another correlation id or
     /// once the pool is stale, as after a reconnect rotated the server's session map.
     session_pool: parking_lot::RwLock<Option<Arc<SessionPool>>>,
     /// Whether this context is the only holder of its session pool, so the pool's sessions
-    /// stop with the context, as a revision tree handle's do. Otherwise the connection pins
-    /// the pool as well, for later calls under the same correlation id to take.
+    /// stop with the context, as a revision tree handle's do. Otherwise, where no endpoint is set
+    /// ([`Self::with_remote_endpoint`]), the connection pins the pool as well, for later calls
+    /// under the same correlation id to take.
     holds_its_sessions: bool,
+    /// The endpoint the session pool is resolved through in place of the connection, if set.
+    endpoint: Option<Arc<RemoteEndpoint>>,
+    /// Set by [`Self::reading_remote_only()`] and [`Self::strict_local_reads()`].
+    pub(crate) local_reads: LocalReads,
+    /// Set by [`Self::with_remote_trust`]; `None` leaves the trust of the remote to the call's
+    /// globals.
+    pub(crate) remote_trust: Option<bool>,
     /// The lazy storage session this context's reads and writes carry, with the correlation id
     /// it was built for. Held strongly: a pending session re-resolves after invalidation, so one
     /// serves every operation against this context's partition under that correlation id, until
@@ -665,11 +849,56 @@ impl RemoteState {
             Err(err) => RemoteState::Failed(err),
         }
     }
+
+    /// The state of a context whose connect is `connect`: pending on it, or what its failure to
+    /// start classifies as.
+    fn connecting(connect: Result<RemoteFuture, ProtocolError>) -> Self {
+        match connect {
+            Ok(future) => RemoteState::Pending(future),
+            Err(error) => RemoteState::from_result(Err(error)),
+        }
+    }
+
+    /// Whether this state holds a connect that failed, or a connection that went stale once the
+    /// transport gave up reconnecting it, so no read can reach the remote through it again.
+    fn is_lost(&self) -> bool {
+        match self {
+            RemoteState::Failed(_) => true,
+            RemoteState::Connected(connection) => connection.stale.load(Ordering::Relaxed),
+            RemoteState::Offline | RemoteState::Pending(_) => false,
+        }
+    }
+
+    /// The state of a context that connects to the remote `config` names at its first use, in the
+    /// execution context of this call, whatever the command was told about going offline.
+    pub(crate) fn on_first_use(repository: RepositoryId, config: &RepositoryConfig) -> Self {
+        let correlation_id = crate::runtime::try_execution_context()
+            .map_or_default(|context| context.globals().correlation_id.to_string());
+        Self::connecting(
+            remote_connect(repository, correlation_id, config, config.identity.clone())
+                .map(protocol::lazy_shared_connect),
+        )
+    }
 }
 
-fn remote_arc(state: RemoteState) -> Arc<tokio::sync::RwLock<RemoteState>> {
+fn remote_arc(state: RemoteState) -> SharedRemote {
     Arc::new(tokio::sync::RwLock::new(state))
 }
+
+/// Whether the current command's mutable writes are discarded: true in a client's dry run, where
+/// [`RepositoryContext::new_with_state`] wraps the mutable store of each context it builds in a
+/// [`WriteDiscardingMutableStore`](crate::store::write_discarding::WriteDiscardingMutableStore),
+/// which contexts derived from those keep. A read after a discarded write answers what the store
+/// held before it. A context built otherwise, such as by [`RepositoryContext::new_server_context`],
+/// keeps its store as it is given.
+pub(crate) fn discards_mutable_writes() -> bool {
+    crate::runtime::try_execution_context()
+        .is_some_and(|context| context.is_client() && context.globals().dry_run())
+}
+
+/// A context's remote, which contexts made from it share: the connection, its pending connect,
+/// or why there is none.
+pub(crate) type SharedRemote = Arc<tokio::sync::RwLock<RemoteState>>;
 
 pub struct RepositoryContextCreationArgs {
     pub paths: Option<RepositoryPaths>,
@@ -708,11 +937,12 @@ impl RepositoryContext {
         filter: Arc<Filter>,
         filesystem_provider: Option<Arc<dyn FilesystemProvider>>,
     ) -> Self {
-        let mutable_store: Arc<dyn MutableStore> = match crate::runtime::try_execution_context() {
-            Some(context) if context.is_client() && context.globals().dry_run() => Arc::new(
+        let mutable_store: Arc<dyn MutableStore> = if discards_mutable_writes() {
+            Arc::new(
                 crate::store::write_discarding::WriteDiscardingMutableStore::new(mutable_store),
-            ),
-            _ => mutable_store,
+            )
+        } else {
+            mutable_store
         };
         let file_system = filesystem_provider.unwrap_or_else(|| {
             Self::default_filesystem(
@@ -735,9 +965,14 @@ impl RepositoryContext {
             mount: None,
             write_token: None,
             repo_lock: None,
+            memory_records: None,
             own_stores: None,
+            background_flush: None,
             session_pool: Default::default(),
             holds_its_sessions: false,
+            endpoint: None,
+            local_reads: LocalReads::Probe,
+            remote_trust: None,
             lazy_session: Default::default(),
             file_system,
         }
@@ -751,7 +986,7 @@ impl RepositoryContext {
     /// across a mount doing two-view work for a view that has not changed.
     ///
     /// The session cells are the exception, starting empty rather than adopting sessions that
-    /// belong to another partition.
+    /// belong to another partition. The endpoint is kept, as it answers per partition.
     fn inherited(&self) -> Self {
         RepositoryContext {
             link_read: self.link_read.clone(),
@@ -767,9 +1002,14 @@ impl RepositoryContext {
             mount: self.mount,
             write_token: self.write_token.as_ref().map(|token| token.share()),
             repo_lock: self.repo_lock.clone(),
+            memory_records: self.memory_records.clone(),
             own_stores: self.own_stores.clone(),
+            background_flush: self.background_flush.clone(),
             session_pool: Default::default(),
             holds_its_sessions: self.holds_its_sessions,
+            endpoint: self.endpoint.clone(),
+            local_reads: self.local_reads,
+            remote_trust: self.remote_trust,
             lazy_session: Default::default(),
             file_system: self.file_system.clone(),
         }
@@ -783,24 +1023,19 @@ impl RepositoryContext {
     /// modified-time keys answer for. A path within the mounted tree is derived from its node
     /// by [`State::node_path`](crate::state::State::node_path).
     ///
-    /// Takes the connection already resolved rather than awaiting it here, and its callers await
-    /// inline rather than through a shared `async fn`. Either would nest one future inside
-    /// another, and `to_link_context` is awaited on every link the read paths cross.
-    fn mounted(
-        &self,
-        id: RepositoryId,
-        mount: MountKind,
-        remote: Result<Arc<Connection>, ProtocolError>,
-    ) -> Self {
+    /// Takes the remote state already resolved or armed rather than awaiting a connect here, and
+    /// its callers await inline rather than through a shared `async fn`. Either would nest one
+    /// future inside another, and `to_link_context` is awaited on every link the read paths cross.
+    fn mounted(&self, id: RepositoryId, mount: MountKind, remote: RemoteState) -> Self {
         RepositoryContext {
             id,
-            remote: remote_arc(RemoteState::from_result(remote)),
+            remote: remote_arc(remote),
             mount: Some(mount),
             ..self.inherited()
         }
     }
 
-    /// Propagates into every context derived from this one.
+    #[cfg(feature = "test-util")]
     pub fn with_link_read(mut self, link_read: CanReadRepository) -> Self {
         self.link_read = link_read;
         self
@@ -824,6 +1059,40 @@ impl RepositoryContext {
         self.path().ok_or_else(|| crate::errors::InvalidArguments {
             reason: "repository context has no working-tree path".to_string(),
         })
+    }
+
+    /// The modified times this instance has recorded: beside its stores where they are in memory,
+    /// and otherwise in its dot directory, where this context holds the instance's repository lock
+    /// and the instance keeps them there. Other contexts keep them in the mutable store.
+    pub fn instance_records(&self) -> Option<&Arc<crate::records::InstanceRecords>> {
+        self.memory_records
+            .as_ref()
+            .or_else(|| self.repo_lock.as_deref().and_then(RepositoryLock::records))
+    }
+
+    /// The repository lock whose records this context writes back once its stores are flushed:
+    /// none where it keeps its records beside its in-memory stores, whose flush does not reach the
+    /// stores on disk that the lock's records describe.
+    fn records_lock(&self) -> Option<&Arc<RepositoryLock>> {
+        self.repo_lock
+            .as_ref()
+            .filter(|_| self.memory_records.is_none())
+    }
+
+    /// Writes the records of [`Self::records_lock`] back to the instance's Lore directory now, as
+    /// the flush that ends a command does. Does nothing where that lock holds no records or this
+    /// context holds no write token.
+    ///
+    /// # Errors
+    ///
+    /// The first error writing a shard. A shard that failed stays changed, so the next write-back
+    /// tries it again.
+    #[lore_macro::test_pub]
+    pub(crate) async fn write_back_instance_records(&self) -> std::io::Result<()> {
+        match (self.records_lock(), &self.write_token) {
+            (Some(lock), Some(token)) => lock.write_back_records(token, false).await,
+            _ => Ok(()),
+        }
     }
 
     pub fn dot_dir_path(&self) -> Result<&Path, crate::errors::InvalidArguments> {
@@ -874,6 +1143,17 @@ impl RepositoryContext {
         self.with_store_hold(stores)
     }
 
+    /// Attach the modified-time records kept beside this context's in-memory stores, where it has
+    /// any, which this context and every context derived from it record their times in.
+    #[must_use]
+    pub(crate) fn with_memory_records(
+        mut self,
+        records: Option<Arc<crate::records::InstanceRecords>>,
+    ) -> Self {
+        self.memory_records = records;
+        self
+    }
+
     /// Attach store claims this context holds for its lifetime, and for the flush it spawns
     /// when it ends, where no repository lock is taken: the creation of a repository, a mounted
     /// filesystem, and a context over a shared store. A hold covering no on-disk store attaches
@@ -885,6 +1165,142 @@ impl RepositoryContext {
     ) -> Self {
         self.own_stores = (!stores.is_empty()).then(|| Arc::new(stores));
         self
+    }
+
+    /// This context holding back its immutable store's background index writes where `hold` is
+    /// set, see [`Self::background_flush`].
+    #[must_use]
+    #[lore_macro::test_pub]
+    pub(crate) fn holding_background_flush(mut self, hold: bool) -> Self {
+        if hold {
+            self.background_flush = self
+                .immutable_store
+                .clone()
+                .hold_background_flush()
+                .map(Arc::new);
+        }
+        self
+    }
+
+    /// Attach store claims this context shares with other contexts, released once the last of
+    /// them drops: a mounted filesystem shares its claims with every context it serves through,
+    /// so work done through any of them keeps the claims until it ends. `None` attaches nothing.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn with_shared_store_hold(
+        mut self,
+        stores: Option<Arc<lore_storage::local::store_lock::StoreHold>>,
+    ) -> Self {
+        self.own_stores = stores;
+        self
+    }
+
+    /// A remote for a holder that serves past the command that built this context, a mounted
+    /// filesystem: its connect started now, in this call's execution context, from the instance's
+    /// configuration, whatever the command was told about going offline, since content the holder
+    /// serves later may be stored on the remote alone. None where the configuration names no
+    /// remote or cannot be read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serving_remote(&self) -> SharedRemote {
+        let config = self
+            .paths
+            .as_ref()
+            .and_then(|paths| load_config(paths.dot_path.join(CONFIG)).ok());
+        let correlation_id = crate::runtime::try_execution_context()
+            .map_or_default(|context| context.globals().correlation_id.to_string());
+        remote_arc(match config {
+            Some(config) => RemoteState::connecting(connect_remote(
+                self.id,
+                correlation_id,
+                &config,
+                config.identity.clone(),
+            )),
+            None => RemoteState::Offline,
+        })
+    }
+
+    /// Arms a connect to the remote `config` names in place of one that failed or a connection
+    /// that went stale, as [`RemoteState::on_first_use`] does. Drops the session pool and the
+    /// storage session held for the lost one, so the next read takes the new connection. Skips a
+    /// state lock held elsewhere.
+    #[lore_macro::test_pub]
+    pub(crate) fn reconnect_if_lost(&self, config: &RepositoryConfig) {
+        let Ok(mut remote) = self.remote.try_write() else {
+            return;
+        };
+        if !remote.is_lost() {
+            return;
+        }
+        *remote = RemoteState::on_first_use(self.id, config);
+        *self.session_pool.write() = None;
+        *self.lazy_session.write() = None;
+    }
+
+    /// This context aimed at the repository mounted at `id` as `mount`, as
+    /// [`Self::to_link_context`] and [`Self::to_layer_context`] make it, but connected through
+    /// this context's remote at its first use rather than now.
+    #[lore_macro::test_pub]
+    pub(crate) fn to_mounted_context_on_first_use(
+        &self,
+        id: RepositoryId,
+        mount: MountKind,
+    ) -> Arc<Self> {
+        let parent = self.remote.clone();
+        let connect = protocol::lazy_shared_connect(async move {
+            resolve_remote(&parent).await?.connect_module(id).await
+        });
+        Arc::new(self.mounted(id, mount, RemoteState::Pending(connect)))
+    }
+
+    /// Gives `remote`, a holder's shared remote ([`Self::serving_remote`]), this context's
+    /// connection, or its connect under way, where `remote` failed, went stale or never
+    /// connected: a holder whose own connect failed, as a remount before the network is up does,
+    /// reaches the remote again through the next command that does. Takes no lock another holds.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn repair_shared_remote(&self, remote: &SharedRemote) {
+        if Arc::ptr_eq(&self.remote, remote) {
+            return;
+        }
+        let Ok(mut shared) = remote.try_write() else {
+            return;
+        };
+        if !(shared.is_lost() || matches!(*shared, RemoteState::Offline)) {
+            return;
+        }
+        let Ok(own) = self.remote.try_read() else {
+            return;
+        };
+        match &*own {
+            RemoteState::Connected(connection) => {
+                *shared = RemoteState::Connected(connection.clone());
+            }
+            RemoteState::Pending(connect) => *shared = RemoteState::Pending(connect.clone()),
+            RemoteState::Offline | RemoteState::Failed(_) => {}
+        }
+    }
+
+    /// This context over `remote`, which the contexts of one holder share
+    /// ([`Self::serving_remote`]).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn with_shared_remote(&self, remote: &SharedRemote) -> Self {
+        RepositoryContext {
+            remote: remote.clone(),
+            ..self.inherited()
+        }
+    }
+
+    /// Claims this context's stores as [`claim_stores`] does, for a holder that uses them outside
+    /// any command: a mounted filesystem.
+    ///
+    /// # Errors
+    ///
+    /// [`RepositoryError`] if either store's claim cannot be taken.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn hold_stores(
+        &self,
+    ) -> Result<lore_storage::local::store_lock::StoreHold, RepositoryError> {
+        claim_stores(&self.immutable_store, &self.mutable_store).await
     }
 
     /// Attach a [`RepositoryWriteToken`] to this context. The token carries
@@ -904,6 +1320,37 @@ impl RepositoryContext {
         self
     }
 
+    /// This context reading from the remote alone, in place of strict local reads: the reads that
+    /// take their options from it
+    /// ([`read_options_from_repository`](crate::immutable::read_options_from_repository)) skip the
+    /// local store and store nothing in it, whatever the cache setting or a fragment's local cache
+    /// priority asks.
+    #[must_use]
+    pub fn reading_remote_only(mut self) -> Self {
+        self.local_reads = LocalReads::Skip;
+        self
+    }
+
+    /// This context telling a failed local read from a miss, in place of reading from the remote
+    /// alone: in the reads that take their options from it, where no remote is in reach, a local
+    /// read that fails or finds a corrupt fragment reports an error, and only an address the local
+    /// store does not hold reports `AddressNotFound`.
+    #[must_use]
+    pub fn strict_local_reads(mut self) -> Self {
+        self.local_reads = LocalReads::Strict;
+        self
+    }
+
+    /// This context trusting the remote as `trust` says, whatever the call's globals say, in the
+    /// reads that take their options from it: a payload fetched from a trusted remote has only its
+    /// sizes checked
+    /// ([`ReadOptions::trust_remote`](lore_storage::options::ReadOptions::trust_remote)).
+    #[must_use]
+    pub fn with_remote_trust(mut self, trust: bool) -> Self {
+        self.remote_trust = Some(trust);
+        self
+    }
+
     /// Spawn a background task that flushes pending store writes to disk.
     /// Called by the client dispatcher after a command completes.
     ///
@@ -915,8 +1362,24 @@ impl RepositoryContext {
     /// cross-process concurrent flushes are safe at the data-structure
     /// level.
     ///
-    /// The mutable store is only flushed when the context holds a write
-    /// token — read-only commands cannot have dirtied it.
+    /// The mutable store, and the instance's records, are only flushed when the
+    /// context holds a write token. A read-only command cannot have dirtied the
+    /// mutable store. It can change the records, by adopting times read from the
+    /// store and by marking a shard it could not read to be replaced. The flush
+    /// of a later command with a write token that shares the repository lock
+    /// writes those changes, and otherwise they are dropped with the lock; the
+    /// next command reads them again. The records of [`Self::records_lock`] are
+    /// written once the stores are flushed, as [`Self::flush`] writes them, and a
+    /// command over in-memory stores writes none. Where the command changed
+    /// them, the task takes a sibling of the token when it is spawned and holds
+    /// it across the store flushes as well as the write-back. That keeps another
+    /// command from changing the records and the anchors between the two, so the
+    /// next write command on the instance waits for the whole flush. The sibling
+    /// is released once the records are written or, when the flush fails and
+    /// writes none, last.
+    ///
+    /// The stores are flushed through [`lore_storage::flush_stores`]. A failed
+    /// flush is logged with the repository's ID.
     ///
     /// The `Arc<RepositoryLock>` is cloned into the task, so the repository
     /// flock and the store claims it contains outlive the caller's
@@ -929,26 +1392,45 @@ impl RepositoryContext {
     /// the repository flock while it claims a store again — the reverse of the
     /// order every command takes them in, and a deadlock against a command in
     /// another process holding that store and waiting for the repository.
-    pub fn try_spawn_post_command_flush(&self, sync_data: bool) {
+    pub fn try_spawn_post_command_flush(&self, options: lore_storage::FlushOptions) {
+        let repository_id = self.id;
         let immutable_store = self.immutable_store.clone();
-        let mutable_store = self
-            .write_token
-            .is_some()
-            .then(|| self.mutable_store.clone());
+        let mutable_store = self.try_mutable_store_arc();
         let repo_lock = self.repo_lock.clone();
+        let records_token = self
+            .records_lock()
+            .and_then(|lock| lock.records())
+            .is_some_and(|records| records.is_dirty())
+            .then(|| self.write_token.as_ref().map(RepositoryWriteToken::share))
+            .flatten();
         let own_stores = self.own_stores.clone();
+        let background_flush = self.background_flush.clone();
         lore_base::runtime::LORE_CONTEXT.sync_scope(
             Arc::new(crate::interface::ExecutionContext::default())
                 as Arc<dyn std::any::Any + Send + Sync>,
             || {
                 lore_spawn_guarded!(async move {
-                    let _ = immutable_store.flush(sync_data).await;
-                    if let Some(mutable_store) = mutable_store {
-                        let _ = mutable_store.flush(sync_data).await;
+                    let durable = options.sync_data;
+                    // A flag, so that the flush's result is not held across the write-back.
+                    let flushed = lore_storage::flush_stores(
+                        immutable_store,
+                        mutable_store,
+                        options,
+                    )
+                    .await
+                    .inspect_err(|err| {
+                        lore_warn!(
+                            "Failed to flush repository {repository_id} after a command: {err}"
+                        );
+                    })
+                    .is_ok();
+                    if flushed && let (Some(lock), Some(token)) = (&repo_lock, records_token) {
+                        lock.write_back_records_or_warn(&token, durable).await;
                     }
                     // The repository flock first, then the store claims it was taken inside.
                     drop(repo_lock);
                     drop(own_stores);
+                    drop(background_flush);
                 });
             },
         );
@@ -967,6 +1449,11 @@ impl RepositoryContext {
 
     pub fn immutable_store(&self) -> Arc<dyn ImmutableStore> {
         self.immutable_store.clone()
+    }
+
+    /// The immutable store, borrowed, for a caller that needs no ownership of it.
+    pub fn immutable_store_ref(&self) -> &Arc<dyn ImmutableStore> {
+        &self.immutable_store
     }
 
     /// Read-only view of the mutable store. Always available; bound to the
@@ -1034,9 +1521,10 @@ impl RepositoryContext {
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
         id: RepositoryId,
+        link_read: CanReadRepository,
     ) -> Self {
         RepositoryContext {
-            link_read: allow_all_repositories(),
+            link_read,
             file_system: Self::default_filesystem(Path::new("")),
             paths: None,
             immutable_store,
@@ -1050,13 +1538,20 @@ impl RepositoryContext {
             mount: None,
             write_token: Some(RepositoryWriteToken::server(&INTERNAL_SERVER_CONTEXT)),
             repo_lock: None,
+            memory_records: None,
             own_stores: None,
+            background_flush: None,
             session_pool: Default::default(),
             holds_its_sessions: false,
+            endpoint: None,
+            local_reads: LocalReads::Probe,
+            remote_trust: None,
             lazy_session: Default::default(),
         }
     }
 
+    /// Takes no link read policy: retargeting the repository must not widen what the requester
+    /// may read.
     pub fn to_server_context(&self, id: RepositoryId) -> Self {
         RepositoryContext {
             id,
@@ -1066,6 +1561,7 @@ impl RepositoryContext {
             write_token: Some(RepositoryWriteToken::server(&INTERNAL_SERVER_CONTEXT)),
             repo_lock: None,
             own_stores: None,
+            background_flush: None,
             ..self.inherited()
         }
     }
@@ -1074,8 +1570,14 @@ impl RepositoryContext {
     pub fn new_null_context(
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
+        link_read: CanReadRepository,
     ) -> Self {
-        Self::new_server_context(immutable_store, mutable_store, RepositoryId::default())
+        Self::new_server_context(
+            immutable_store,
+            mutable_store,
+            RepositoryId::default(),
+            link_read,
+        )
     }
 
     /// This context without the write token and repository lock, for a holder that outlives
@@ -1087,9 +1589,52 @@ impl RepositoryContext {
             write_token: None,
             repo_lock: None,
             own_stores: None,
+            background_flush: None,
             file_system: crate::fs::invalid_filesystem_provider::InvalidFilesystemProvider::new(),
             ..self.inherited()
         }
+    }
+
+    /// A context over this context's stores for the instance mounted at `root` whose `.lore` is
+    /// `dot_path`, as the service serves it when remounting: the instance's view, a remote
+    /// connected on first use, no write token, and the records this context keeps beside its
+    /// in-memory stores, where it has any. Reads nothing inside `root`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mounted_instance_context(
+        &self,
+        root: &Path,
+        dot_path: &Path,
+        instance_id: InstanceId,
+        config: &RepositoryConfig,
+    ) -> Result<Self, RepositoryError> {
+        let id = read_id_from_file(dot_path.join(ID)).internal("Repository not found")?;
+        let filter = Arc::new(
+            filter::load_view(dot_path.join(VIEW_FILTER))
+                .forward::<RepositoryError>("Failed to load repository view")?,
+        );
+        let context = execution_context();
+        let remote = RemoteState::connecting(connect(
+            id,
+            context.globals(),
+            config,
+            config.identity.clone(),
+        ));
+        let mounted = Self::new_with_state(
+            Some(RepositoryPaths::new(
+                root.to_path_buf(),
+                dot_path.to_path_buf(),
+            )),
+            self.immutable_store.clone(),
+            self.mutable_store.clone(),
+            id,
+            instance_id,
+            remote,
+            filter,
+            None,
+        )
+        .with_memory_records(self.memory_records.clone());
+        mounted.set_disable_cache(cache_disabled(context.globals(), config));
+        Ok(mounted)
     }
 
     /// Rebuild this context with a different filter view and remote connection,
@@ -1115,7 +1660,7 @@ impl RepositoryContext {
             Ok(remote) => remote.connect_module(id).await,
             Err(err) => Err(err),
         };
-        Arc::new(self.mounted(id, MountKind::Link, remote))
+        Arc::new(self.mounted(id, MountKind::Link, RemoteState::from_result(remote)))
     }
 
     /// This context aimed at the repository a layer draws from, as
@@ -1126,7 +1671,7 @@ impl RepositoryContext {
             Ok(remote) => remote.connect_module(id).await,
             Err(err) => Err(err),
         };
-        Arc::new(self.mounted(id, MountKind::Layer, remote))
+        Arc::new(self.mounted(id, MountKind::Layer, RemoteState::from_result(remote)))
     }
 
     /// This context reading the same repository through `filter`, inheriting everything else as
@@ -1174,75 +1719,147 @@ impl RepositoryContext {
             .store(direct, Ordering::Relaxed);
     }
 
-    pub async fn flush(&self, sync_data: bool) -> Result<(), RepositoryError> {
-        let immutable_store = self.immutable_store.clone();
-        let immutable_result = immutable_store.flush(sync_data).await;
+    /// See [`RepositoryRuntimeSettings::write_in_place`].
+    pub fn write_in_place(&self) -> bool {
+        self.settings.write_in_place.load(Ordering::Relaxed)
+    }
 
-        let mutable_store = self.mutable_store.clone();
-        let mutable_result = mutable_store.flush(sync_data).await;
+    /// See [`RepositoryRuntimeSettings::write_in_place`].
+    pub fn set_write_in_place(&self, in_place: bool) {
+        self.settings
+            .write_in_place
+            .store(in_place, Ordering::Relaxed);
+    }
 
-        immutable_result
-            .and(mutable_result)
-            .forward::<RepositoryError>("Failed to flush stores to disk")
+    pub fn prefetch_tree(&self) -> bool {
+        self.settings.prefetch_tree.load(Ordering::Relaxed)
+    }
+
+    pub fn set_prefetch_tree(&self, prefetch: bool) {
+        self.settings
+            .prefetch_tree
+            .store(prefetch, Ordering::Relaxed);
+    }
+
+    /// Flushes the stores through [`lore_storage::flush_stores`], then writes back the records of
+    /// [`Self::records_lock`], synced under `options.sync_data` as the stores are, where this
+    /// context holds a write token. The records wait for the stores: written ahead of a flush that fails, they
+    /// would describe content the instance's anchors on disk do not name, and a scan would trust
+    /// them. A failed write-back is logged and does not fail the flush: the records are advisory,
+    /// and a shard that failed stays changed.
+    pub async fn flush(&self, options: lore_storage::FlushOptions) -> Result<(), RepositoryError> {
+        lore_storage::flush_stores(
+            self.immutable_store.clone(),
+            Some(self.mutable_store.clone()),
+            options,
+        )
+        .await
+        .forward::<RepositoryError>("flushing the stores")?;
+        if let (Some(lock), Some(token)) = (self.records_lock(), &self.write_token) {
+            lock.write_back_records_or_warn(token, options.sync_data)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Flushes as [`Self::flush`] does where this context holds back its stores' background index
+    /// writes ([`Self::background_flush`]), for a command that writes them before it reports its
+    /// result, and does nothing otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`RepositoryError`] from the flush.
+    pub async fn flush_held_back(
+        &self,
+        options: lore_storage::FlushOptions,
+    ) -> Result<(), RepositoryError> {
+        if self.background_flush.is_none() {
+            return Ok(());
+        }
+        self.flush(options).await
+    }
+
+    /// Flushes as [`Self::flush_held_back`] does for a command that failed, whose error is its
+    /// outcome, and logs a failure of the flush as a warning.
+    pub async fn flush_held_back_after_failure(&self, options: lore_storage::FlushOptions) {
+        if let Err(err) = self.flush_held_back(options).await {
+            lore_warn!(
+                "Failed to flush repository {} after a failed command: {err}",
+                self.id
+            );
+        }
     }
 
     /// Returns the remote connection, awaiting the pending connect task on first call.
     /// Concurrent callers share a single in-flight connect via the state machine's
     /// `Shared` future. After resolution, the state is promoted so subsequent calls
     /// hit the read-lock fast path.
-    pub async fn remote(&self) -> Result<Arc<Connection>, ProtocolError> {
-        // Fast path: resolved states take only the read lock and return immediately.
-        let fut = match &*self.remote.read().await {
-            RemoteState::Offline => return Err(ProtocolError::from(NoRemote)),
-            RemoteState::Connected(c) => return Ok(c.clone()),
-            RemoteState::Failed(e) => return Err(e.clone()),
-            RemoteState::Pending(fut) => fut.clone(),
-        };
-
-        // Slow path: await the shared future. All concurrent callers awaken together
-        // when it resolves.
-        let result = fut.await;
-
-        // Opportunistically promote to the terminal state so future calls skip the
-        // shared future entirely. Racing writers are harmless — the matches! guard
-        // makes the second write a no-op.
-        let mut guard = self.remote.write().await;
-        if matches!(*guard, RemoteState::Pending(_)) {
-            *guard = match &result {
-                Ok(c) => RemoteState::Connected(c.clone()),
-                Err(ProtocolError::NoRemote(_)) => RemoteState::Offline,
-                Err(e) => RemoteState::Failed(e.clone()),
-            };
-        }
-        result
+    pub fn remote(&self) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + '_ {
+        resolve_remote(&self.remote)
     }
 
     /// The storage session pool for this repository under `correlation_id`, resolved once and
-    /// reused for as long as it [`serves`](SessionPool::serves) that correlation id.
+    /// reused for as long as it [`serves`](SessionPool::serves) that correlation id. Resolved
+    /// through the endpoint [`Self::with_remote_endpoint`] set where there is one, and through
+    /// the context's connection otherwise.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
     #[lore_macro::test_pub]
-    pub(crate) async fn session_pool(
-        &self,
-        correlation_id: &str,
-    ) -> Result<Arc<SessionPool>, ProtocolError> {
-        if let Some(pool) = self.cached_session_pool(correlation_id) {
-            return Ok(pool);
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn session_pool<'a>(
+        &'a self,
+        correlation_id: &'a str,
+    ) -> impl Future<Output = Result<Arc<SessionPool>, ProtocolError>> + 'a {
+        async move {
+            if let Some(pool) = self.cached_session_pool(correlation_id) {
+                return Ok(pool);
+            }
+            let pool = if let Some(endpoint) = &self.endpoint {
+                endpoint.session_pool(&self.id, correlation_id).await?
+            } else {
+                self.connection_session_pool(correlation_id).await?
+            };
+            *self.session_pool.write() = Some(pool.clone());
+            Ok(pool)
         }
-        let remote = self.remote().await?;
-        let pool = if self.holds_its_sessions {
-            remote
-                .unpinned_session_pool(self.id, correlation_id)
-                .await?
-        } else {
-            remote.session_pool(self.id, correlation_id).await?
-        };
-        *self.session_pool.write() = Some(pool.clone());
-        Ok(pool)
+    }
+
+    /// The session pool for this repository under `correlation_id` from the context's connection:
+    /// one the connection does not pin where the context holds its sessions, and one it pins
+    /// otherwise.
+    ///
+    /// A future of its own, so that the connection, borrowed across either await, is held by this
+    /// future alone and not by every state of [`Self::session_pool`]'s. Not an `async fn`, which
+    /// would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn connection_session_pool<'a>(
+        &'a self,
+        correlation_id: &'a str,
+    ) -> impl Future<Output = Result<Arc<SessionPool>, ProtocolError>> + 'a {
+        async move {
+            let remote = self.remote().await?;
+            if self.holds_its_sessions {
+                remote.unpinned_session_pool(self.id, correlation_id).await
+            } else {
+                remote.session_pool(self.id, correlation_id).await
+            }
+        }
     }
 
     /// This context as the only holder of its session pools, so their sessions stop with it
     /// rather than stay pinned on the connection.
     pub fn holding_its_sessions(mut self) -> Self {
         self.holds_its_sessions = true;
+        self
+    }
+
+    /// This context taking its session pools from `endpoint` in place of its connection, so the
+    /// endpoint holds them and [`Self::holding_its_sessions`] does not apply. The endpoint is
+    /// asked only when a remote read or write needs a session under a correlation id that no pool
+    /// held here serves.
+    #[must_use]
+    pub fn with_remote_endpoint(mut self, endpoint: Arc<RemoteEndpoint>) -> Self {
+        self.endpoint = Some(endpoint);
         self
     }
 
@@ -1336,6 +1953,8 @@ impl RepositoryContext {
 
 #[error_set]
 pub enum RepositoryError {
+    Cancelled,
+    LinkPinsDiverge,
     RepositoryAlreadyExists,
     RepositoryNotFound,
     NodeNotFound,
@@ -1382,36 +2001,6 @@ pub enum RepositoryError {
     MissingIdentity,
 }
 
-impl EventError for RepositoryError {
-    fn translated(&self) -> LoreError {
-        match self {
-            RepositoryError::Disconnected(_) => LoreError::Connection,
-            RepositoryError::SlowDown(_) => LoreError::SlowDown,
-            RepositoryError::Oversized(_) => LoreError::Oversized,
-            RepositoryError::FileNotFound(_) => LoreError::FileNotFound,
-            RepositoryError::NotFound(_)
-            | RepositoryError::RepositoryNotFound(_)
-            | RepositoryError::BranchNotFound(_)
-            | RepositoryError::RevisionNotFound(_)
-            | RepositoryError::LayerNotFound(_)
-            | RepositoryError::LinkNotFound(_)
-            | RepositoryError::NodeNotFound(_) => LoreError::NotFound,
-            RepositoryError::AddressNotFound(_) => LoreError::AddressNotFound,
-            RepositoryError::PayloadNotFound(_) => LoreError::PayloadNotFound,
-            RepositoryError::InvalidPath(_) | RepositoryError::InvalidArguments(_) => {
-                LoreError::InvalidArguments
-            }
-            RepositoryError::RepositoryAlreadyExists(_)
-            | RepositoryError::BranchAlreadyExists(_) => LoreError::AlreadyExists,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RepositoryAccess {
     NoStore,
@@ -1427,15 +2016,55 @@ pub const CONFIG: &str = "config.toml";
 pub const SERVICE: &str = "service";
 pub const DOT_URCIGNORE: &str = ".urcignore";
 pub const DOT_LOREIGNORE: &str = ".loreignore";
+/// The instance's own ignore rules, in its Lore directory. They only exclude, and are never
+/// committed.
+pub const INSTANCE_IGNORE: &str = "ignore";
 
-/// Whether `name` is the repository's own directory, in any ASCII case.
+/// Whether `name` is the repository's own directory: in any ASCII case, with the trailing dots and
+/// spaces Windows drops, as the 8.3 short name Windows gives it, such as `LORE~1`, or with a stream
+/// of it after a colon, such as `.lore::$INDEX_ALLOCATION`.
 ///
 /// No node carries such a name: a writer refuses it, a per-node read refuses it, and a walk
 /// skips the node, so content in a revision never stands in for the control directory, on a
 /// filesystem that folds case as much as on one that does not.
+///
+/// Every such spelling opens with the directory's name or its short name, so a name opening with
+/// neither is answered from its first bytes.
 #[inline]
 pub fn is_reserved_node_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(DOT_URC) || name.eq_ignore_ascii_case(DOT_LORE)
+    let name = name.as_bytes();
+    [DOT_URC, DOT_LORE].into_iter().any(|dot| {
+        strip_prefix_ignore_ascii_case(name, dot.as_bytes())
+            .or_else(|| strip_short_name(name, dot.trim_start_matches('.').as_bytes()))
+            .is_some_and(names_the_stem_on_windows)
+    })
+}
+
+/// `name` past `prefix`, which it opens with in any ASCII case.
+fn strip_prefix_ignore_ascii_case<'a>(name: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let (head, tail) = name.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+/// `name` past the 8.3 short name Windows makes from `stem`, which it opens with: the stem, a
+/// tilde and a number, in any ASCII case.
+fn strip_short_name<'a>(name: &'a [u8], stem: &[u8]) -> Option<&'a [u8]> {
+    let tail = strip_prefix_ignore_ascii_case(name, stem)?.strip_prefix(b"~")?;
+    let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    (digits > 0).then_some(&tail[digits..])
+}
+
+/// Whether Windows reads a name ending in `tail` as the name before it, or as a stream of it:
+/// `tail` is dots and spaces, then anything after a colon.
+fn names_the_stem_on_windows(tail: &[u8]) -> bool {
+    for &byte in tail {
+        match byte {
+            b':' => return true,
+            b'.' | b' ' => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub const SALT_URC: &[u8] = b"urc";
@@ -1459,20 +2088,143 @@ pub const MINE_SUFFIX: &str = "~mine";
 /// automerge removes the ones it wrote.
 pub const MERGE_ARTIFACT_SUFFIXES: [&str; 3] = [MINE_SUFFIX, THEIRS_SUFFIX, BASE_SUFFIX];
 
-pub fn get_dot_lore_path(path: &std::path::Path) -> Result<PathBuf, InvalidPath> {
+/// The name of the file a merge copy named `name` sits beside: `name` without the
+/// [`MERGE_ARTIFACT_SUFFIXES`] suffix it ends in. `None` where it ends in none of them, or is a
+/// suffix alone.
+pub fn merge_copy_owner(name: &str) -> Option<&str> {
+    MERGE_ARTIFACT_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|owner| !owner.is_empty())
+}
+
+/// Refuses another SWFS instance once the service mounts as many as SWFS supports
+/// ([`SwfsMountManager::MOUNT_LIMIT`](crate::fs::swfs::mount_manager::SwfsMountManager::MOUNT_LIMIT)).
+///
+/// An early check, so a create or clone that would be refused fails before any of the instance is
+/// made rather than after the setup work. It claims nothing: two instances can both pass it, and
+/// [`SwfsMountManager::create_mount`](crate::fs::swfs::mount_manager::SwfsMountManager::create_mount)
+/// checks again under a lock as it mounts, which is what keeps the count within the limit. Outside
+/// a service there is no mount to count, and creating the instance is refused there anyway.
+pub(crate) fn refuse_swfs_past_mount_limit() -> Result<(), NotSupported> {
+    match MountManagerState::mount_manager() {
+        Some(manager) => manager.swfs().refuse_past_mount_limit(),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a repository at `path` inside an SWFS instance's mount, whether or not it is an SWFS
+/// instance itself.
+///
+/// A nested repository is an instance with its own state whose working tree lies in the parent's,
+/// unknown to it: inside a mount, its files would live in the parent's SWFS write cache. Links and
+/// layers are a separate kind of nesting, the parent's own content its operations realize, and
+/// are not refused here.
+pub(crate) fn refuse_nesting_in_swfs_mount(
+    path: &std::path::Path,
+) -> Result<(), crate::errors::InvalidArguments> {
+    if let Some(mount) =
+        MountManagerState::mount_manager().and_then(|manager| manager.swfs().mount_containing(path))
+    {
+        return Err(crate::errors::InvalidArguments {
+            reason: format!(
+                "{} can't be used: it lies inside the SWFS instance at {}, which holds no nested \
+                 repository with its own state",
+                path.display(),
+                mount.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Refuses `path`, for a new instance or an external root, where it is nested in an instance:
+/// inside another repository's working tree, where it would be a tree the parent's scans include,
+/// or inside an SWFS or FUSE instance's mount, whose Lore directory is outside its tree and whose
+/// files the mount presents.
+pub(crate) fn refuse_instance_nested_at(
+    path: &std::path::Path,
+) -> Result<(), crate::errors::InvalidArguments> {
+    refuse_nesting_in_swfs_mount(path)?;
+    #[cfg(target_os = "linux")]
+    if let Some((mount, _)) = crate::fs::fuse::discover::lore_mount_containing(path) {
+        return Err(crate::errors::InvalidArguments {
+            reason: format!(
+                "{} can't be used: it lies inside the FUSE instance mounted at {}, whose files the \
+                 mount presents",
+                path.display(),
+                mount.display()
+            ),
+        });
+    }
+    if let Some(parent) = path
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.join(DOT_LORE).is_dir() || ancestor.join(DOT_URC).is_dir())
+    {
+        return Err(crate::errors::InvalidArguments {
+            reason: format!(
+                "{} can't be used: it lies inside the working tree of the repository at {}, whose \
+                 scans would include it",
+                path.display(),
+                parent.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// What finding a Lore directory can fail with: an invalid path, or an internal error naming why
+/// the external directory of the virtual instance at the path is unknown.
+#[error_set]
+pub enum DotLorePathError {
+    InvalidPath,
+}
+
+/// The Lore directory of the instance at `path`: the external `.lore` of a virtual instance
+/// mounted there, or the `.lore` (or legacy `.urc`) in `path`. In the service, a mounted path
+/// answers from what its mount recorded. Elsewhere, inside a FUSE mount, the external root is
+/// resolved only once the mount matches, so a path outside a virtual instance pays nothing for
+/// it.
+pub fn get_dot_lore_path(path: &std::path::Path) -> Result<PathBuf, DotLorePathError> {
+    dot_lore_path(path, None)
+}
+
+/// [`get_dot_lore_path`] in the external root `state` its caller resolved, for a caller that judges
+/// several instances.
+pub fn get_dot_lore_path_in(
+    path: &std::path::Path,
+    state: &crate::global::external_dir::resolve::RootState,
+) -> Result<PathBuf, DotLorePathError> {
+    dot_lore_path(path, Some(state))
+}
+
+/// [`get_dot_lore_path`] in the external root `state`, or one it resolves where that is `None`.
+fn dot_lore_path(
+    path: &std::path::Path,
+    state: Option<&crate::global::external_dir::resolve::RootState>,
+) -> Result<PathBuf, DotLorePathError> {
     if let Some(mount_manager) = MountManagerState::mount_manager() {
         match mount_manager.check_for_external_lore_dir(path) {
-            Ok(Some(path)) => {
-                return Ok(path);
-            }
+            Ok(Some(path)) => return Ok(path),
             Ok(None) => {}
             Err(_) => {
                 return Err(InvalidPath {
                     path: format!("{}", path.display()),
-                });
+                }
+                .into());
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some(dot_lore) =
+        crate::fs::fuse::discover::discover_external_dot_lore(path, state)
+            .forward::<DotLorePathError>("finding the Lore directory of a FUSE instance")?
+    {
+        return Ok(dot_lore);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
     let legacy = path.join(DOT_URC);
     Ok(if legacy.is_dir() {
         legacy
@@ -1488,21 +2240,14 @@ pub fn get_dot_lore_path(path: &std::path::Path) -> Result<PathBuf, InvalidPath>
 /// that require a reachable remote — clone, delete, info, link — pass `false` so a
 /// missing host is an error rather than a silently local repository.
 pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), RepositoryError> {
-    let url = if url.contains("://") {
-        url::Url::parse(url).internal("Invalid URL")?
-    } else {
-        // No scheme means no host to find, so the whole argument is the name. That
-        // includes a slash-separated one such as `org/project`, which `is_valid_name`
-        // supports: reading the first segment as a host would both truncate the name and
-        // record a remote the caller never configured. Naming a remote takes a scheme.
-        if allow_no_remote {
-            return Ok((String::default(), url.to_string()));
-        }
-        let mut protocol_url = lore_transport::DEFAULT_PROTOCOL.to_string();
-        protocol_url.push_str("://");
-        protocol_url.push_str(url);
-        url::Url::parse(protocol_url.as_str()).internal("Invalid URL")?
-    };
+    // No scheme means no host to find, so the whole argument is the name. That
+    // includes a slash-separated one such as `org/project`, which `is_valid_name`
+    // supports: reading the first segment as a host would both truncate the name and
+    // record a remote the caller never configured. Naming a remote takes a scheme.
+    if allow_no_remote && !url.contains("://") {
+        return Ok((String::default(), url.to_string()));
+    }
+    let url = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
     let protocol = url.scheme();
     let host = url
         .host_str()
@@ -1551,16 +2296,35 @@ pub fn load_repository_config_from_dot_dir(
 }
 
 pub fn load_repository_config(path: impl AsRef<Path>) -> Result<RepositoryConfig, RepositoryError> {
-    load_repository_config_from_dot_dir(&get_dot_lore_path(path.as_ref())?)
+    load_repository_config_from_dot_dir(
+        &get_dot_lore_path(path.as_ref())
+            .forward::<RepositoryError>("finding the Lore directory")?,
+    )
 }
 
-/// Process-local holder for the repository directory `FSLock`. Lifetime is
-/// managed via an `Arc` + weak-ref cache so overlapping commands share one
-/// acquisition; the underlying flock drops when the last strong reference is
-/// released.
+/// Whether the repository at `path`, whose Lore directory [`get_dot_lore_path`] finds at
+/// `dot_path`, may be removed to put a new one in its place. Only an ordinary repository may. A
+/// Lore directory outside `path` belongs to a mounted virtual clone whatever its config holds, and
+/// a config that names a VFS marks one inside it.
+#[lore_macro::test_pub]
+pub(crate) fn force_may_replace(path: &Path, dot_path: &Path) -> bool {
+    dot_path.parent() == Some(path)
+        && !load_repository_config_from_dot_dir(dot_path)
+            .is_ok_and(|config| config.vfs_type().is_virtual())
+}
+
+/// Process-local holder for the repository directory `FSLock`. Lifetime is managed via an `Arc`
+/// and a weak-ref cache, so overlapping commands that share the lock take one acquisition between
+/// them, and an exclusive holder is shared with none; the underlying flock drops when the last
+/// strong reference is released.
 #[lore_macro::test_pub]
 pub(crate) struct RepositoryLock {
-    /// Declared first so it drops first. Rust drops fields in declaration order,
+    /// The instance's recorded modified times, the set its mount shares
+    /// ([`crate::records::InstanceRecords::open_canonical`]), or `None` where the command that
+    /// created the holder keeps them elsewhere ([`records_location`]). Written back by the
+    /// context's flush, before the lock is released.
+    records: Option<Arc<crate::records::InstanceRecords>>,
+    /// Declared before the store locks so it drops before them. Rust drops fields in declaration order,
     /// so the repository flock is released before the store locks that contain
     /// it — the reverse of acquisition, which is what containment means on the
     /// way out.
@@ -1581,6 +2345,122 @@ pub(crate) struct RepositoryLock {
     /// Repository creation takes no repository lock, so it builds none of this: its
     /// writes go through the stores, each taking its own claim.
     _stores: lore_storage::local::store_lock::StoreHold,
+    /// This holder's place in its directory's [`RepositoryLockGate`]: shared with the other
+    /// holders of the process, or alone. Declared last, so the flock is released before an
+    /// exclusive holder in this process can be created for the directory.
+    admission: LockAdmission,
+}
+
+impl RepositoryLock {
+    /// The instance's recorded modified times, the set its mount shares, or `None` where the
+    /// command that created the holder keeps them elsewhere.
+    pub(crate) fn records(&self) -> Option<&Arc<crate::records::InstanceRecords>> {
+        self.records.as_ref()
+    }
+
+    /// Writes back the instance's records, each shard synced to disk where `durable`, keeping this
+    /// lock until every write has landed.
+    ///
+    /// # Errors
+    ///
+    /// The first error writing a shard. A shard that failed stays changed, so the next write-back
+    /// tries it again.
+    async fn write_back_records(
+        self: &Arc<Self>,
+        token: &RepositoryWriteToken,
+        durable: bool,
+    ) -> std::io::Result<()> {
+        match &self.records {
+            Some(records) => records.write_back(token, durable, Arc::clone(self)).await,
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::write_back_records`], logging a failure: the records are advisory.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments beside the write-back's
+    /// future, in every flush; the write-back's future is mapped rather than awaited in a block,
+    /// which would hold it twice.
+    fn write_back_records_or_warn<'a>(
+        self: &'a Arc<Self>,
+        token: &'a RepositoryWriteToken,
+        durable: bool,
+    ) -> impl Future<Output = ()> + 'a {
+        futures::FutureExt::map(self.write_back_records(token, durable), |written| {
+            if let Err(err) = written {
+                lore_warn!("Failed to write modified time records: {err}");
+            }
+        })
+    }
+
+    /// Whether a command can share this holder, which it can unless the holder is held alone or
+    /// a command waits to hold the lock alone. A command turned away waits for its turn at the
+    /// gate, behind the one waiting to hold the lock alone, so commands that keep a shared holder
+    /// alive never keep that one out for good.
+    fn admits_sharing(&self) -> bool {
+        match &self.admission {
+            LockAdmission::Shared {
+                exclusive_waiting, ..
+            } => exclusive_waiting.load(Ordering::Acquire) == 0,
+            LockAdmission::Exclusive { .. } => false,
+        }
+    }
+}
+
+/// How a command holds an instance's repository lock against the other commands of its process,
+/// which take the flock once between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[lore_macro::test_pub]
+pub(crate) enum LockSharing {
+    /// Shares one holder with the other commands of the process.
+    Shared,
+    /// Holds the lock alone: waits for every other command of the process on the instance to
+    /// release it, and keeps them out until it is done.
+    Exclusive,
+}
+
+/// The per-directory state that orders holders of one repository lock within the process.
+#[derive(Default)]
+struct RepositoryLockGate {
+    /// Serializes taking the flock, so only one caller at a time reaches into it.
+    init: tokio::sync::Mutex<()>,
+    /// Read by every shared holder for its life and written by an exclusive one, so an exclusive
+    /// holder exists only while no shared one does.
+    admission: Arc<tokio::sync::RwLock<()>>,
+    /// The callers waiting to hold the lock alone. While any waits, a shared holder admits no more
+    /// commands, which queue at `admission` behind it instead.
+    exclusive_waiting: Arc<AtomicUsize>,
+    /// The callers waiting at `admission` to share the lock, which tests read to tell a caller
+    /// waiting there from one waiting on the flock.
+    shared_waiting: Arc<AtomicUsize>,
+}
+
+/// A caller counted in one of the counts of a [`RepositoryLockGate`]'s waiting callers until it is
+/// dropped, as it is once the caller is admitted or gives up.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum LockAdmission {
+    Shared {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+        /// The gate's count of callers waiting to hold the lock alone.
+        exclusive_waiting: Arc<AtomicUsize>,
+    },
+    Exclusive {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
 }
 
 /// Claims `immutable` and then `mutable` for a use of the repository they belong to, which
@@ -1657,27 +2537,146 @@ where
 
 static REPOSITORY_LOCK_CACHE: OnceLock<DashMap<PathBuf, Weak<RepositoryLock>>> = OnceLock::new();
 
-/// Per-path init mutexes used to serialize first-time flock acquisition for a
-/// given repository path. Held only during the double-checked-locking init
-/// dance in `get_or_create_repository_lock`. The sync `RwLock` around the map
-/// is held only briefly to read or insert a per-path `tokio::sync::Mutex`; it
-/// is never held across an `.await`.
-static REPOSITORY_LOCK_INIT_MUTEXES: OnceLock<
-    std::sync::RwLock<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+/// Per-path gates that serialize first-time flock acquisition for a repository path and order
+/// shared and exclusive holders of it; see [`RepositoryLockGate`]. The sync `RwLock` around the
+/// map is held only briefly to read or insert a gate; it is never held across an `.await`.
+static REPOSITORY_LOCK_GATES: OnceLock<
+    std::sync::RwLock<HashMap<PathBuf, Arc<RepositoryLockGate>>>,
 > = OnceLock::new();
+
+/// How many callers wait at the gate to share the repository lock of the Lore directory at
+/// `dot_path`.
+#[cfg(feature = "test-util")]
+pub fn shared_callers_waiting(dot_path: &Path) -> usize {
+    let key = dot_path
+        .canonicalize()
+        .unwrap_or_else(|_| dot_path.to_path_buf());
+    repository_lock_gate(&key)
+        .shared_waiting
+        .load(Ordering::Acquire)
+}
+
+/// How many callers wait to hold the repository lock of the Lore directory at `dot_path` alone.
+#[cfg(feature = "test-util")]
+pub fn exclusive_callers_waiting(dot_path: &Path) -> usize {
+    let key = dot_path
+        .canonicalize()
+        .unwrap_or_else(|_| dot_path.to_path_buf());
+    repository_lock_gate(&key)
+        .exclusive_waiting
+        .load(Ordering::Acquire)
+}
+
+/// The count of the stores opened past the store cache, per canonical store directory.
+#[cfg(feature = "test-util")]
+pub mod store_opens {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+
+    /// A store a repository opens.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Store {
+        Immutable,
+        Mutable,
+    }
+
+    /// The opens of each store of one directory so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Opens {
+        /// Opens of the immutable store.
+        pub immutable: usize,
+        /// Opens of the mutable store.
+        pub mutable: usize,
+    }
+
+    static OPENS: LazyLock<Mutex<HashMap<PathBuf, Opens>>> = LazyLock::new(Default::default);
+
+    pub(super) fn count(key: &Path, store: Store) {
+        let mut opens = OPENS.lock();
+        let opens = opens.entry(key.to_path_buf()).or_default();
+        match store {
+            Store::Immutable => opens.immutable += 1,
+            Store::Mutable => opens.mutable += 1,
+        }
+    }
+
+    /// The opens of the stores in the directory `path` names.
+    pub fn opens_in(path: &Path) -> Opens {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        OPENS.lock().get(&key).copied().unwrap_or_default()
+    }
+}
+
+/// The gate of the directory `key` names.
+fn repository_lock_gate(key: &Path) -> Arc<RepositoryLockGate> {
+    let gates = REPOSITORY_LOCK_GATES.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Some(existing) = gates
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+    {
+        return existing.clone();
+    }
+    gates
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// Where an instance keeps its modified-time records.
+#[lore_macro::test_pub]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordsLocation {
+    /// In its dot directory, shared by the commands holding its repository lock and its mount.
+    DotDirectory,
+    /// In memory beside its in-memory stores ([`InMemoryStores`]), shared by every context over
+    /// them. Stores that end with the process would leave records on disk that outlive the
+    /// revision they describe.
+    Memory,
+    /// In the mutable store. An SWFS mount presents the recorded times, which it reads from the
+    /// store.
+    MutableStore,
+}
+
+/// Where an instance of `config` keeps its modified-time records, its stores in memory where
+/// `in_memory`.
+#[lore_macro::test_pub]
+fn records_location(config: &RepositoryConfig, in_memory: bool) -> RecordsLocation {
+    if config.vfs_type() == VfsType::Swfs {
+        RecordsLocation::MutableStore
+    } else if in_memory {
+        RecordsLocation::Memory
+    } else {
+        RecordsLocation::DotDirectory
+    }
+}
 
 /// Acquire (or reuse, via weak-ref cache) the process-local `RepositoryLock`
 /// for a repository's dot-directory (`.lore/` or `.urc/`).
 ///
-/// Overlapping commands in the same process share one `Arc<RepositoryLock>` —
-/// the OS-level flock is acquired once and released when the last strong
-/// reference drops. Concurrent first-time initializers are serialized via a
-/// per-path `tokio::sync::Mutex` so only one thread calls into the OS flock
-/// for a given path at a time; others wait, then observe the cached entry.
+/// With [`LockSharing::Shared`], overlapping commands in the same process share one
+/// `Arc<RepositoryLock>` — the OS-level flock is acquired once and released when the last strong
+/// reference drops. With [`LockSharing::Exclusive`], the caller waits until no other holder for
+/// the directory is alive in the process and gets one of its own, which no other caller joins;
+/// they wait for it instead. An exclusive caller waits for the holders alive when it comes; while
+/// it waits, a shared holder admits no more commands, which queue behind it at the gate.
+/// Concurrent first-time initializers are serialized per directory so only one thread calls into
+/// the OS flock for a given path at a time; others wait, then observe the cached entry.
+///
+/// A holder this call creates keeps the instance's modified-time records in the dot directory
+/// where `instance_records` is set. A cached holder keeps the choice it was created with.
 #[lore_macro::test_pub]
 pub(crate) async fn get_or_create_repository_lock(
     dot_path: PathBuf,
     stores: lore_storage::local::store_lock::StoreHold,
+    instance_records: bool,
+    sharing: LockSharing,
 ) -> Result<
     (
         Arc<RepositoryLock>,
@@ -1693,7 +2692,10 @@ pub(crate) async fn get_or_create_repository_lock(
     // guards its creator supplied, on whichever store objects that command was using;
     // dropping this caller's would leave it holding the repository flock with no claim
     // of its own, which is the shape the containment exists to prevent.
-    if let Some(holder) = cache.get(&dot_path).and_then(|w| w.upgrade()) {
+    if sharing == LockSharing::Shared
+        && let Some(holder) = cache.get(&dot_path).and_then(|w| w.upgrade())
+        && holder.admits_sharing()
+    {
         return Ok((holder, stores));
     }
 
@@ -1701,33 +2703,44 @@ pub(crate) async fn get_or_create_repository_lock(
     // take a second flock on it, which excludes the first inside this very process. Bound
     // before the insert below, so no shard guard from the lookup is still held by then.
     let key = dot_path.canonicalize().unwrap_or_else(|_| dot_path.clone());
-    let cached = cache.get(&key).and_then(|w| w.upgrade());
-    if let Some(holder) = cached {
+    if let Some(holder) = cache
+        .get(&key)
+        .and_then(|w| w.upgrade())
+        .filter(|holder| sharing == LockSharing::Shared && holder.admits_sharing())
+    {
         cache.insert(dot_path, Arc::downgrade(&holder));
         return Ok((holder, stores));
     }
 
-    // Slow path: serialize init attempts per directory so only one of them calls
-    // into the OS flock.
-    let mutexes =
-        REPOSITORY_LOCK_INIT_MUTEXES.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
-    let init_mutex = {
-        if let Some(existing) = mutexes.read().unwrap().get(&key) {
-            existing.clone()
-        } else {
-            let mut w = mutexes.write().unwrap();
-            w.entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+    let gate = repository_lock_gate(&key);
+    let admission = match sharing {
+        LockSharing::Shared => {
+            let _waiting = Waiting::new(&gate.shared_waiting);
+            LockAdmission::Shared {
+                _guard: gate.admission.clone().read_owned().await,
+                exclusive_waiting: Arc::clone(&gate.exclusive_waiting),
+            }
+        }
+        LockSharing::Exclusive => {
+            let _waiting = Waiting::new(&gate.exclusive_waiting);
+            LockAdmission::Exclusive {
+                _guard: gate.admission.clone().write_owned().await,
+            }
         }
     };
 
-    let _guard = init_mutex.lock().await;
+    // Serialize init attempts per directory so only one of them calls into the OS flock.
+    let _guard = gate.init.lock().await;
 
-    // Re-check the cache — another task may have finished initializing while
-    // we were waiting on the init mutex.
-    let cached = cache.get(&key).and_then(|w| w.upgrade());
-    if let Some(holder) = cached {
+    // Re-check the cache: another task may have finished initializing while this caller waited at
+    // the gate. A shared caller admitted at the gate joins any holder alive, whether or not a
+    // caller now waits to hold the lock alone: its admission proves no holder is held alone, and
+    // a holder of its own would take a second flock on the directory.
+    let admitted = cache
+        .get(&key)
+        .and_then(|w| w.upgrade())
+        .filter(|_| sharing == LockSharing::Shared);
+    if let Some(holder) = admitted {
         cache.insert(dot_path, Arc::downgrade(&holder));
         return Ok((holder, stores));
     }
@@ -1738,9 +2751,16 @@ pub(crate) async fn get_or_create_repository_lock(
         .await
         .internal("Failed to get exclusive access to repository")?;
 
+    let records = if instance_records {
+        Some(crate::records::InstanceRecords::open_canonical(&key).await)
+    } else {
+        None
+    };
     let holder = Arc::new(RepositoryLock {
+        records,
         _lock: lock,
         _stores: stores,
+        admission,
     });
     if key != dot_path {
         cache.insert(key, Arc::downgrade(&holder));
@@ -1759,10 +2779,37 @@ static IMMUTABLE_STORE_CACHE: OnceLock<DashMap<PathBuf, Weak<dyn ImmutableStore>
 static MUTABLE_STORE_CACHE: OnceLock<DashMap<PathBuf, Weak<crate::store::mutable::MutableStore>>> =
     OnceLock::new();
 
-static IN_MEMORY_IMMUTABLE_CACHE: OnceLock<DashMap<PathBuf, Arc<dyn ImmutableStore>>> =
-    OnceLock::new();
+/// The stores of the in-memory instances of this process, by Lore directory, kept until
+/// [`repository_release`]. A cell is empty until a call to [`in_memory_stores`] creates its stores.
+static IN_MEMORY_STORES_CACHE: OnceLock<
+    DashMap<PathBuf, Arc<tokio::sync::OnceCell<InMemoryStores>>>,
+> = OnceLock::new();
 
-static IN_MEMORY_MUTABLE_CACHE: OnceLock<DashMap<PathBuf, Arc<dyn MutableStore>>> = OnceLock::new();
+/// An instance's in-memory stores, and the modified-time records kept beside them, which end
+/// with them.
+#[derive(Clone)]
+pub struct InMemoryStores {
+    pub immutable: Arc<dyn ImmutableStore>,
+    pub mutable: Arc<dyn MutableStore>,
+    /// The instance's records ([`crate::records::InstanceRecords::in_memory`]).
+    pub records: Arc<crate::records::InstanceRecords>,
+}
+
+impl InMemoryStores {
+    /// New, empty stores and records.
+    ///
+    /// # Errors
+    ///
+    /// [`RepositoryError`] if the stores cannot be created.
+    async fn create() -> Result<Self, RepositoryError> {
+        let (immutable, mutable) = create_client_memory_stores().await?;
+        Ok(Self {
+            immutable,
+            mutable,
+            records: crate::records::InstanceRecords::in_memory(),
+        })
+    }
+}
 
 /// The key a store cache files a store under: the directory `path` names, resolved.
 ///
@@ -1824,31 +2871,44 @@ static IMMUTABLE_STORE_INIT_MUTEXES: OnceLock<
     std::sync::RwLock<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 > = OnceLock::new();
 
-pub fn get_cached_in_memory_stores(
-    path: &PathBuf,
-) -> Option<(Arc<dyn ImmutableStore>, Arc<dyn MutableStore>)> {
-    let imm = IN_MEMORY_IMMUTABLE_CACHE
+/// The in-memory stores cached for the Lore directory `path`.
+pub fn get_cached_in_memory_stores(path: &Path) -> Option<InMemoryStores> {
+    IN_MEMORY_STORES_CACHE
         .get_or_init(DashMap::new)
         .get(path)
-        .map(|r| r.clone())?;
-    let mut_ = IN_MEMORY_MUTABLE_CACHE
-        .get_or_init(DashMap::new)
-        .get(path)
-        .map(|r| r.clone())?;
-    Some((imm, mut_))
+        .and_then(|cell| cell.get().cloned())
 }
 
-pub fn cache_in_memory_stores(
-    path: PathBuf,
-    immutable: Arc<dyn ImmutableStore>,
-    mutable: Arc<dyn MutableStore>,
-) {
-    IN_MEMORY_IMMUTABLE_CACHE
+/// Caches `stores` for the Lore directory `path` until [`repository_release`].
+pub fn cache_in_memory_stores(path: PathBuf, stores: InMemoryStores) {
+    IN_MEMORY_STORES_CACHE
         .get_or_init(DashMap::new)
-        .insert(path.clone(), immutable);
-    IN_MEMORY_MUTABLE_CACHE
+        .insert(path, Arc::new(tokio::sync::OnceCell::from(stores)));
+}
+
+/// The in-memory stores cached for the Lore directory `path`, created and cached by a call that
+/// finds none. A call made while another creates them waits for that one, so the calls share one
+/// set of stores and records until [`repository_release`] removes it or
+/// [`cache_in_memory_stores`] replaces it.
+///
+/// # Errors
+///
+/// [`RepositoryError`] if the stores cannot be created.
+async fn in_memory_stores(path: &Path) -> Result<InMemoryStores, RepositoryError> {
+    if let Some(stores) = get_cached_in_memory_stores(path) {
+        lore_debug!("Reusing cached in-memory stores");
+        return Ok(stores);
+    }
+    #[cfg(feature = "test-util")]
+    crate::test_util::in_memory_stores_missed().await;
+    // The `or_default` guard dies at the `;`, so the shard lock is not held across the await.
+    #[allow(clippy::disallowed_methods)]
+    let cell = IN_MEMORY_STORES_CACHE
         .get_or_init(DashMap::new)
-        .insert(path, mutable);
+        .entry(path.to_path_buf())
+        .or_default()
+        .clone();
+    cell.get_or_try_init(InMemoryStores::create).await.cloned()
 }
 
 /// Spawns a task that keeps `immutable` and `mutable` for `duration`, so a call in that window
@@ -1895,8 +2955,12 @@ pub async fn stop_store_gc() {
     if let Some(cache) = IMMUTABLE_STORE_CACHE.get() {
         stores.extend(cache.iter().filter_map(|entry| entry.value().upgrade()));
     }
-    if let Some(cache) = IN_MEMORY_IMMUTABLE_CACHE.get() {
-        stores.extend(cache.iter().map(|entry| entry.value().clone()));
+    if let Some(cache) = IN_MEMORY_STORES_CACHE.get() {
+        stores.extend(
+            cache
+                .iter()
+                .filter_map(|entry| entry.value().get().map(|cached| cached.immutable.clone())),
+        );
     }
 
     // Driven together so every store is asked to stop on the first poll, rather than each
@@ -1904,15 +2968,16 @@ pub async fn stop_store_gc() {
     futures::future::join_all(stores.into_iter().map(|store| store.stop_gc(true))).await;
 }
 
-/// Release the cached in-memory stores for the given repository path.
+/// Release the cached in-memory stores, and the records kept beside them, for the given
+/// repository path.
 ///
 /// Active `RepositoryContext` instances stay valid — they hold their own `Arc` to the
 /// stores — and a disk-backed store is freed when the last of them drops.
 ///
-/// # Why only the in-memory caches
+/// # Why only the in-memory cache
 ///
 /// The two families are cached differently and need opposite treatment. The in-memory
-/// caches hold `Arc`s: an in-memory store has no disk to fall back to, nothing else
+/// cache holds `Arc`s: an in-memory store has no disk to fall back to, nothing else
 /// ever frees one, and releasing them is the work only this function can do.
 ///
 /// The disk-backed caches hold `Weak`s. They free nothing when removed, expire on
@@ -1930,12 +2995,8 @@ pub async fn stop_store_gc() {
 pub fn repository_release(path: impl AsRef<Path>) {
     let path = path.as_ref();
     for dot_dir in [DOT_URC, DOT_LORE] {
-        let dot_path = path.join(dot_dir);
-        if let Some(cache) = IN_MEMORY_IMMUTABLE_CACHE.get() {
-            cache.remove(&dot_path);
-        }
-        if let Some(cache) = IN_MEMORY_MUTABLE_CACHE.get() {
-            cache.remove(&dot_path);
+        if let Some(cache) = IN_MEMORY_STORES_CACHE.get() {
+            cache.remove(&path.join(dot_dir));
         }
     }
 }
@@ -2016,19 +3077,69 @@ pub async fn create_client_immutable_store(
     create_options: ImmutableStoreCreateOptions,
     verify_write: bool,
 ) -> Result<(Arc<dyn ImmutableStore>, Option<StoreGuard>), RepositoryError> {
-    create_immutable_store_at_path(
-        get_shared_store_path_for_repo(config)
+    let (path, create_options) =
+        immutable_store_path_and_options(config, dotpath.as_ref(), create_options).await?;
+    create_immutable_store_at_path(path, create_options, verify_write).await
+}
+
+/// The path of the repository's immutable store, in the shared store its config names or
+/// under `dotpath`, and the GC options `create_options` become for it: a shared store collects
+/// to its own limits, as [`crate::shared_store::SharedStoreConfig::gc_options`] gives them.
+pub async fn immutable_store_path_and_options(
+    config: &RepositoryConfig,
+    dotpath: &Path,
+    create_options: ImmutableStoreCreateOptions,
+) -> Result<(PathBuf, ImmutableStoreCreateOptions), RepositoryError> {
+    Ok(
+        match get_shared_store_for_repo(config)
             .await
             .forward::<RepositoryError>("Failed to access shared store")?
-            .unwrap_or_else(|| dotpath.as_ref().to_owned()),
-        create_options,
-        verify_write,
+        {
+            Some((path, shared_store_config)) => {
+                (path, shared_store_config.gc_options(create_options))
+            }
+            None => (dotpath.to_owned(), create_options),
+        },
     )
-    .await
+}
+
+/// What [`try_hold_immutable_store`] found.
+pub enum ImmutableStoreHold {
+    /// A hold on the store's lock, which keeps it for this process until it is dropped.
+    Held(StoreGuard),
+    /// Another process holds the store's lock, or another task of this process is taking it at that
+    /// moment.
+    Busy,
+    /// Nothing to hold: the store's directory, or its lock, can't be found or opened, which the
+    /// open then meets as it would without the hold.
+    Nothing,
+}
+
+/// Takes, without waiting, a hold on the lock of the immutable store that `directory` holds, the
+/// one an open opens there ([`PreparedOpen::immutable_store_directory`]). An open while the hold lives
+/// joins it, as it joins the hold of another command of this process, and from then on keeps the
+/// store with its own claims. The hold is a read through a lock without store state, see
+/// [`lore_storage::local::store_lock::StoreLock::without_state`], tried as
+/// [`lore_storage::local::store_lock::StoreLock::try_acquire`] tries it.
+pub async fn try_hold_immutable_store(directory: &Path) -> ImmutableStoreHold {
+    let Ok(lock) =
+        lore_storage::local::store_lock::StoreLock::without_state(directory.join("immutable"))
+    else {
+        return ImmutableStoreHold::Nothing;
+    };
+    match lock
+        .try_acquire(lore_storage::local::store_lock::Intent::Read)
+        .await
+    {
+        Ok(Some(held)) => ImmutableStoreHold::Held(held),
+        Ok(None) => ImmutableStoreHold::Busy,
+        Err(_) => ImmutableStoreHold::Nothing,
+    }
 }
 
 /// The client immutable store at `path`, from the store cache or opened here, with the claim
-/// it was opened under when this call opened it, `None` when it came from the cache.
+/// it was opened under when this call opened it, `None` when it came from the cache. Options that
+/// set GC limits apply to a cached store too.
 ///
 /// A caller keeps that claim until its own claim on the store has joined it, so the store is
 /// current at that claim rather than reloading what its opening read: see
@@ -2040,17 +3151,15 @@ pub async fn create_immutable_store_at_path(
 ) -> Result<(Arc<dyn ImmutableStore>, Option<StoreGuard>), RepositoryError> {
     // Fast path: upgrade an existing weak reference.
     if let Some(store) = get_cached_immutable_store(&path) {
-        lore_debug!("Reusing cached immutable store");
-        return Ok((store, None));
+        return Ok(reuse_cached_immutable_store(store, &create_options));
     }
 
     // Filed under the directory the path names, so another spelling of it reaches the same
     // store rather than building a second one over the same files.
     let key = canonical_store_key(&path);
     if let Some(store) = get_cached_immutable_store(&key) {
-        lore_debug!("Reusing cached immutable store");
         cache_immutable_store(path, store.clone());
-        return Ok((store, None));
+        return Ok(reuse_cached_immutable_store(store, &create_options));
     }
 
     // Slow path: serialize concurrent first-time initializers per directory so only
@@ -2074,9 +3183,8 @@ pub async fn create_immutable_store_at_path(
 
     // Re-check the cache — another task may have finished while we waited.
     if let Some(store) = get_cached_immutable_store(&key) {
-        lore_debug!("Reusing cached immutable store");
         cache_immutable_store(path, store.clone());
-        return Ok((store, None));
+        return Ok(reuse_cached_immutable_store(store, &create_options));
     }
 
     let (store, opening) = crate::store::immutable::create_claimed(
@@ -2087,6 +3195,8 @@ pub async fn create_immutable_store_at_path(
     )
     .await
     .forward::<RepositoryError>("Failed to create local store")?;
+    #[cfg(feature = "test-util")]
+    store_opens::count(&key, store_opens::Store::Immutable);
 
     // Let storage-layer load-triggered GC passes obtain a sink bound to the calling
     // command's context (idempotent; first registration wins).
@@ -2099,6 +3209,16 @@ pub async fn create_immutable_store_at_path(
     cache_immutable_store(path, store.clone());
 
     Ok((store, opening))
+}
+
+/// `store` from the store cache, with the GC limits `create_options` sets applied to it.
+fn reuse_cached_immutable_store(
+    store: Arc<dyn ImmutableStore>,
+    create_options: &ImmutableStoreCreateOptions,
+) -> (Arc<dyn ImmutableStore>, Option<StoreGuard>) {
+    lore_debug!("Reusing cached immutable store");
+    lore_storage::maintenance::spawn_gc(&store, create_options);
+    (store, None)
 }
 
 /// The repository's mutable store, in the shared store its config names or under `dotpath`,
@@ -2115,21 +3235,24 @@ pub async fn create_client_mutable_store(
             .await
             .forward::<RepositoryError>("Failed to access shared store")?
     {
-        // Reject repositories that have a local mutable store alongside a
-        // shared store configuration. Automatic migration is not supported.
-        let local_mutable = dotpath.join("mutable");
-        if local_mutable.exists() {
-            return Err(RepositoryError::internal(
-                "This repository has a local mutable store but is configured to use a shared store. Reclone the repository with `lore clone --use-shared-store` to use the shared mutable store.",
-            ));
-        }
-
+        refuse_local_mutable_store(&dotpath)?;
         global_path
     } else {
         dotpath
     };
 
     create_mutable_store_at_path(path, immutable_store).await
+}
+
+/// Refuses the Lore directory `dotpath` of a repository configured to use a shared store while it
+/// holds a mutable store of its own, which nothing migrates.
+fn refuse_local_mutable_store(dotpath: &Path) -> Result<(), RepositoryError> {
+    if dotpath.join("mutable").exists() {
+        return Err(RepositoryError::internal(
+            "This repository has a local mutable store but is configured to use a shared store. Reclone the repository with `lore clone --use-shared-store` to use the shared mutable store.",
+        ));
+    }
+    Ok(())
 }
 
 /// The client mutable store at `path`, from the store cache or opened here, with the claim it
@@ -2188,6 +3311,8 @@ pub async fn create_mutable_store_at_path(
     )
     .await
     .forward::<RepositoryError>("Failed to create local store")?;
+    #[cfg(feature = "test-util")]
+    store_opens::count(&key, store_opens::Store::Mutable);
 
     if key != path {
         cache_mutable_store(key, store.clone());
@@ -2229,7 +3354,64 @@ fn connect(
     if globals.offline() {
         return Err(ProtocolError::from(NoRemote));
     }
+    connect_remote(
+        repository,
+        globals.correlation_id.to_string(),
+        config,
+        identity,
+    )
+}
 
+/// [`connect`] whatever the command was told about going offline, for a holder that serves past
+/// the command that built it.
+fn connect_remote(
+    repository: RepositoryId,
+    correlation_id: String,
+    config: &RepositoryConfig,
+    identity: Option<String>,
+) -> Result<RemoteFuture, ProtocolError> {
+    remote_connect(repository, correlation_id, config, identity).map(protocol::shared_connect)
+}
+
+/// The connection `remote` holds, as [`RepositoryContext::remote`] answers it. Only the connect
+/// awaited is promoted, not one armed in its place since.
+async fn resolve_remote(remote: &SharedRemote) -> Result<Arc<Connection>, ProtocolError> {
+    // Fast path: resolved states take only the read lock and return immediately.
+    let fut = match &*remote.read().await {
+        RemoteState::Offline => return Err(ProtocolError::from(NoRemote)),
+        RemoteState::Connected(c) => return Ok(c.clone()),
+        RemoteState::Failed(e) => return Err(e.clone()),
+        RemoteState::Pending(fut) => fut.clone(),
+    };
+
+    // Slow path: await the shared future. All concurrent callers awaken together
+    // when it resolves.
+    let result = fut.clone().await;
+
+    // Opportunistically promote to the terminal state so future calls skip the
+    // shared future entirely. Racing writers are harmless — the guard makes the
+    // second write a no-op.
+    let mut guard = remote.write().await;
+    if matches!(&*guard, RemoteState::Pending(current) if current.ptr_eq(&fut)) {
+        *guard = match &result {
+            Ok(c) => RemoteState::Connected(c.clone()),
+            Err(ProtocolError::NoRemote(_)) => RemoteState::Offline,
+            Err(e) => RemoteState::Failed(e.clone()),
+        };
+    }
+    result
+}
+
+/// The connect [`connect_remote`] runs, not yet started.
+fn remote_connect(
+    repository: RepositoryId,
+    correlation_id: String,
+    config: &RepositoryConfig,
+    identity: Option<String>,
+) -> Result<
+    impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
+    ProtocolError,
+> {
     let remote_url = config.remote_url.clone();
     remote_url.as_ref().inspect(|url| {
         lore_debug!("Using repository config remote: {url}",);
@@ -2241,8 +3423,7 @@ fn connect(
     let remote_url = remote_url.as_deref().unwrap_or_default().to_string();
     let identity = identity.as_deref().unwrap_or_default().to_string();
 
-    let correlation_id = globals.correlation_id.to_string();
-    Ok(protocol::shared_connect(async move {
+    Ok(async move {
         let connection =
             protocol::connect(remote_url.as_str(), identity.as_str(), repository).await?;
         // Pre-warm the session pool so it's ready when the command runs
@@ -2250,7 +3431,7 @@ fn connect(
             let _ = connection.session_pool(repository, &correlation_id).await;
         }
         Ok(connection)
-    }))
+    })
 }
 
 pub fn read_id_from_file(path: PathBuf) -> io::Result<RepositoryId> {
@@ -2299,15 +3480,149 @@ pub async fn load_and_connect(
 /// command and hand siblings (via [`RepositoryWriteToken::share`]) to each
 /// construction, keeping the per-path write mutex held across the whole
 /// flow without deadlocking on re-acquisition.
-///
-/// Instance ID recovery and instance registration are boxed. They run only for
-/// an instance missing its ID file or its registration, and inline they would
-/// make every command's future as large as theirs.
-pub async fn load_and_connect_with_token(
+pub fn load_and_connect_with_token(
     path: &Path,
     access: RepositoryAccess,
     write_token: Option<RepositoryWriteToken>,
-) -> Result<Arc<RepositoryContext>, RepositoryError> {
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    open_repository(path, access, write_token, LockSharing::Shared)
+}
+
+/// Opens the instance at `path` for writing where its Lore directory holds no instance file, which
+/// recovers its instance ID from the store, or gives it a new one, as a write command's open does,
+/// so that it can then be opened without its stores. Does nothing where the file is there, and in a
+/// dry run, which writes no file.
+///
+/// # Errors
+///
+/// [`RepositoryError`] where the instance cannot be opened.
+pub async fn recover_missing_instance_file(path: &Path) -> Result<(), RepositoryError> {
+    let instance_file = get_dot_lore_path(path)
+        .forward::<RepositoryError>("finding the Lore directory")?
+        .join(INSTANCE);
+    if execution_context().globals().dry_run() {
+        return Ok(());
+    }
+    match lore_io::IoDriver::global()
+        .symlink_stat(&instance_file)
+        .await
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        // Any other failure is the plan's own open to report.
+        _ => return Ok(()),
+    }
+    let token = RepositoryWriteToken::acquire(path).await;
+    let repository = Box::pin(load_and_connect_with_token(
+        path,
+        RepositoryAccess::ReadWrite,
+        Some(token),
+    ))
+    .await?;
+    repository
+        .flush(lore_storage::FlushOptions::default())
+        .await?;
+    Ok(())
+}
+
+/// [`load_and_connect_with_token`] for a write command that holds the instance's repository lock
+/// alone, keeping out the other commands of its process as well as those of other processes: it
+/// waits for the commands of its process that hold the lock, and while it waits, or holds the lock,
+/// commands of its process that open the instance wait for it.
+pub fn load_and_connect_exclusive(
+    path: &Path,
+    write_token: RepositoryWriteToken,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    open_repository(
+        path,
+        RepositoryAccess::ReadWrite,
+        Some(write_token),
+        LockSharing::Exclusive,
+    )
+}
+
+/// The first step of [`load_and_connect_with_token`]: the open of the instance at `path` up to its
+/// stores, which takes no lock. [`PreparedOpen::finish`] is the rest.
+pub fn prepare_open(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+) -> impl Future<Output = Result<PreparedOpen<'_>, RepositoryError>> + '_ {
+    prepare_open_holding(path, access, write_token, LockSharing::Shared)
+}
+
+/// An open of an instance prepared up to its stores, as [`prepare_open`] gives it: it has read the
+/// instance's files, looked up the identity, set up the remote and found the directory of the
+/// immutable store it opens, and holds no lock.
+pub struct PreparedOpen<'a> {
+    path: &'a Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+    sharing: LockSharing,
+    dot_path: PathBuf,
+    config_path: PathBuf,
+    instance_path: PathBuf,
+    repository: RepositoryId,
+    instance_id: crate::instance::InstanceId,
+    config: RepositoryConfig,
+    persist_identity: bool,
+    remote: Result<protocol::RemoteFuture, ProtocolError>,
+    verify_write: bool,
+    stores_to_open: StoresToOpen,
+}
+
+/// The stores a [`PreparedOpen`] opens.
+enum StoresToOpen {
+    /// Private stores in memory, for an open without store access.
+    Private,
+    /// The stores in memory kept for the instance in this process.
+    InMemory,
+    /// The stores on disk, the immutable store in `directory`, opened with `options`.
+    OnDisk {
+        directory: PathBuf,
+        options: ImmutableStoreCreateOptions,
+    },
+}
+
+impl<'a> PreparedOpen<'a> {
+    /// The directory that holds the immutable store on disk the open opens: the instance's Lore
+    /// directory, or the shared store its config names. `None` where its stores are in memory.
+    pub fn immutable_store_directory(&self) -> Option<&Path> {
+        match &self.stores_to_open {
+            StoresToOpen::OnDisk { directory, .. } => Some(directory),
+            StoresToOpen::Private | StoresToOpen::InMemory => None,
+        }
+    }
+
+    /// The rest of the open, as [`load_and_connect_with_token`] describes: opens and claims the
+    /// stores, then takes the repository lock.
+    pub fn finish(
+        self,
+    ) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + 'a {
+        finish_open(self)
+    }
+}
+
+/// Opens the repository at `path` as [`load_and_connect_with_token`] describes, holding its
+/// repository lock as `sharing` says: [`prepare_open_holding`], then [`finish_open`].
+fn open_repository(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+    sharing: LockSharing,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    futures::TryFutureExt::and_then(
+        prepare_open_holding(path, access, write_token, sharing),
+        finish_open,
+    )
+}
+
+/// [`prepare_open`] for an open that holds the repository lock as `sharing` says.
+async fn prepare_open_holding(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+    sharing: LockSharing,
+) -> Result<PreparedOpen<'_>, RepositoryError> {
     require_text_root(path)?;
     debug_assert!(
         matches!(
@@ -2331,7 +3646,8 @@ pub async fn load_and_connect_with_token(
         },
     );
 
-    let dot_path = get_dot_lore_path(path)?;
+    let dot_path =
+        get_dot_lore_path(path).forward::<RepositoryError>("finding the Lore directory")?;
 
     let id_path = dot_path.join(ID);
     let config_path = dot_path.join(CONFIG);
@@ -2359,6 +3675,8 @@ pub async fn load_and_connect_with_token(
     let global = context.globals();
     let mut config = load_config(config_path.as_path())?;
 
+    #[cfg(feature = "test-util")]
+    crate::test_util::looking_up_identity().await;
     let mut identity = config.identity.clone();
     let mut identity_resolved_from_auth = false;
     if let Some(given_identity) = global.identity() {
@@ -2418,119 +3736,197 @@ pub async fn load_and_connect_with_token(
     let options =
         incremental_gc_options(read_only, global.no_gc() || global.dry_run(), config_store);
 
-    // Create stores — disk-backed mutable store may need deferred upgrade — and claim them
-    // for the command, which holds the claims in its repository lock below. NoStore commands
-    // claim nothing: they touch no repository files.
-    let mut needs_upgrade = false;
-    let (immutable_store, mutable_store, stores) = if access == RepositoryAccess::NoStore {
-        let (imm, mut_) = create_client_memory_stores().await?;
-        (imm, mut_ as Arc<dyn MutableStore>, None)
+    let stores_to_open = if access == RepositoryAccess::NoStore {
+        StoresToOpen::Private
     } else if global.in_memory() {
-        let (imm, mut_) = if let Some(stores) = get_cached_in_memory_stores(&dot_path) {
-            lore_debug!("Reusing cached in-memory stores");
-            stores
-        } else {
-            let (imm, mut_) = create_client_memory_stores().await?;
-            cache_in_memory_stores(dot_path.clone(), imm.clone(), mut_.clone());
-            (imm, mut_)
+        StoresToOpen::InMemory
+    } else {
+        let (directory, options) =
+            immutable_store_path_and_options(&config, dot_path.as_path(), options).await?;
+        StoresToOpen::OnDisk { directory, options }
+    };
+
+    Ok(PreparedOpen {
+        path,
+        access,
+        write_token,
+        sharing,
+        dot_path,
+        config_path,
+        instance_path,
+        repository,
+        instance_id,
+        config,
+        persist_identity,
+        remote,
+        verify_write,
+        stores_to_open,
+    })
+}
+
+/// [`PreparedOpen::finish`].
+///
+/// Instance ID recovery and instance registration are boxed. They run only for
+/// an instance missing its ID file or its registration, and inline they would
+/// make every command's future as large as theirs.
+///
+/// Not an `async fn`, which would hold the prepared open beside the parts it is taken apart into.
+#[allow(clippy::manual_async_fn)]
+fn finish_open(
+    prepared: PreparedOpen<'_>,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    let PreparedOpen {
+        path,
+        access,
+        write_token,
+        sharing,
+        dot_path,
+        config_path,
+        instance_path,
+        repository,
+        instance_id,
+        mut config,
+        persist_identity,
+        remote,
+        verify_write,
+        stores_to_open,
+    } = prepared;
+    async move {
+        let context = execution_context();
+        let global = context.globals();
+
+        // Create stores — disk-backed mutable store may need deferred upgrade — and claim them
+        // for the command, which holds the claims in its repository lock below. NoStore commands
+        // claim nothing: they touch no repository files.
+        let mut needs_upgrade = false;
+        let records_location = records_location(&config, global.in_memory());
+        let mut memory_records = None;
+        let (immutable_store, mutable_store, stores) = match stores_to_open {
+            StoresToOpen::Private => {
+                let (imm, mut_) = create_client_memory_stores().await?;
+                (imm, mut_ as Arc<dyn MutableStore>, None)
+            }
+            StoresToOpen::InMemory => {
+                let cached = in_memory_stores(&dot_path).await?;
+                let stores = claim_stores(&cached.immutable, &cached.mutable).await?;
+                memory_records =
+                    (records_location == RecordsLocation::Memory).then_some(cached.records);
+                (cached.immutable, cached.mutable, Some(stores))
+            }
+            StoresToOpen::OnDisk { directory, options } => {
+                let (immutable_store, opening) =
+                    create_immutable_store_at_path(directory, options, verify_write).await?;
+                let (immutable_store, mutable_store, stores) =
+                    claim_opened_stores(immutable_store, opening, |immutable_store| {
+                        create_client_mutable_store(&config, dot_path.as_path(), immutable_store)
+                    })
+                    .await?;
+                needs_upgrade = mutable_store.needs_upgrade();
+                (
+                    immutable_store,
+                    mutable_store as Arc<dyn MutableStore>,
+                    Some(stores),
+                )
+            }
         };
-        let stores = claim_stores(&imm, &mut_).await?;
-        (imm, mut_, Some(stores))
-    } else {
-        let (immutable_store, opening) =
-            create_client_immutable_store(&config, dot_path.as_path(), options, verify_write)
-                .await?;
-        let (immutable_store, mutable_store, stores) =
-            claim_opened_stores(immutable_store, opening, |immutable_store| {
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store)
-            })
-            .await?;
-        needs_upgrade = mutable_store.needs_upgrade();
-        (
-            immutable_store,
-            mutable_store as Arc<dyn MutableStore>,
-            Some(stores),
-        )
-    };
 
-    // Acquired **after** the stores' claims and contained by them. There are two ways
-    // into a store — `lore_storage_open` takes store locks and has no repository lock
-    // to put first, and this path takes both — and one pair taken in two orders is a
-    // cycle that neither process returns from. The store locks are therefore the
-    // outer pair, which is the order both paths can satisfy.
-    //
-    // The cost is that `id`, `config` and `instance` are read above without the
-    // repository flock. `lore_storage_open` already reads the config that way, on
-    // the path that runs most often. The one write this function makes to it waits for
-    // the lock, below.
-    let repo_lock = match stores {
-        Some(stores) => Some(get_or_create_repository_lock(dot_path.clone(), stores).await?),
-        None => None,
-    };
+        // Acquired **after** the stores' claims and contained by them. There are two ways
+        // into a store — `lore_storage_open` takes store locks and has no repository lock
+        // to put first, and this path takes both — and one pair taken in two orders is a
+        // cycle that neither process returns from. The store locks are therefore the
+        // outer pair, which is the order both paths can satisfy.
+        //
+        // The cost is that `id`, `config` and `instance` are read above without the
+        // repository flock. `lore_storage_open` already reads the config that way, on
+        // the path that runs most often. The one write this function makes to it waits for
+        // the lock, below.
+        let repo_lock = match stores {
+            Some(stores) => Some(
+                get_or_create_repository_lock(
+                    dot_path.clone(),
+                    stores,
+                    records_location == RecordsLocation::DotDirectory,
+                    sharing,
+                )
+                .await?,
+            ),
+            None => None,
+        };
 
-    // Read again under the lock, and only the identity changed: the copy above was
-    // read before the lock was held, so writing it back whole would undo whatever
-    // another process wrote to the file in between.
-    if persist_identity && let Ok(mut persisted) = load_config(config_path.as_path()) {
-        persisted.identity.clone_from(&config.identity);
-        let _ = save_config(config_path.as_path(), &persisted).await;
-    }
-
-    let filter = load_filter(path)?;
-
-    // Resolve the remote eagerly only when we need it for the mutable store upgrade.
-    // Otherwise keep it pending so local-only commands never block on the connect.
-    let resolved_remote_for_upgrade = if needs_upgrade {
-        match &remote {
-            Ok(shared) => Some(shared.clone().await),
-            Err(err) => Some(Err(err.clone())),
+        // Read again under the lock, and only the identity changed: the copy above was
+        // read before the lock was held, so writing it back whole would undo whatever
+        // another process wrote to the file in between.
+        if persist_identity && let Ok(mut persisted) = load_config(config_path.as_path()) {
+            persisted.identity.clone_from(&config.identity);
+            let _ = save_config(config_path.as_path(), &persisted).await;
         }
-    } else {
-        None
-    };
 
-    // Deferred mutable store upgrade — requires remote connection.
-    // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
-    let mutable_store = if needs_upgrade {
-        lore_debug!("Upgrading local mutable store");
+        // A FUSE working tree is the service's own mount, which the service never reads through: its
+        // ignore file is read from the provider serving it, once the mount is found below.
+        let filter = if config.vfs_type() == VfsType::Fuse {
+            None
+        } else {
+            Some(load_filter(path)?)
+        };
 
-        // **Claimed to write across the whole migration, before the live store is dropped.**
-        //
-        // The migration rewrites every bucket of every group through a store built by
-        // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
-        // advances no epoch. Any other process holding retained in-memory state for
-        // this directory would observe the same epoch before and after, read it as
-        // current, and serve pre-migration buckets — flushing them back over the
-        // migrated files if any were dirty.
-        //
-        // A write claim, so the epoch advances up front rather than at the end: a process
-        // that dies mid-migration has already told everyone its state is worthless. It
-        // marks nothing dirty, since the rewrite goes straight to disk and a command that
-        // only reads never flushes the mutable store to clear it. The claim outlives the
-        // `drop` below because the flock belongs to the directory rather than to a store
-        // object, so the store re-created afterwards joins the same one.
-        let migrating = {
-            let (store, _opening) =
+        // Resolve the remote eagerly only when we need it for the mutable store upgrade.
+        // Otherwise keep it pending so local-only commands never block on the connect.
+        let resolved_remote_for_upgrade = if needs_upgrade {
+            match &remote {
+                Ok(shared) => Some(shared.clone().await),
+                Err(err) => Some(Err(err.clone())),
+            }
+        } else {
+            None
+        };
+
+        // Deferred mutable store upgrade — requires remote connection.
+        // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
+        let mutable_store = if needs_upgrade {
+            lore_debug!("Upgrading local mutable store");
+
+            // **Claimed to write across the whole migration, before the live store is dropped.**
+            //
+            // The migration rewrites every bucket of every group through a store built by
+            // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
+            // advances no epoch. Any other process holding retained in-memory state for
+            // this directory would observe the same epoch before and after, read it as
+            // current, and serve pre-migration buckets — flushing them back over the
+            // migrated files if any were dirty.
+            //
+            // A write claim, so the epoch advances up front rather than at the end: a process
+            // that dies mid-migration has already told everyone its state is worthless. It
+            // marks nothing dirty, since the rewrite goes straight to disk and a command that
+            // only reads never flushes the mutable store to clear it. The claim outlives the
+            // `drop` below because the flock belongs to the directory rather than to a store
+            // object, so the store re-created afterwards joins the same one.
+            let migrating = {
+                let (store, _opening) = create_client_mutable_store(
+                    &config,
+                    dot_path.as_path(),
+                    immutable_store.clone(),
+                )
+                .await?;
+                store
+                    .hold_to_rewrite()
+                    .await
+                    .forward_any::<RepositoryError>(
+                        "claiming the mutable store for its migration",
+                    )?
+            };
+
+            // Drop existing mutable store so upgrade has sole ownership of on-disk data
+            drop(mutable_store);
+
+            // Create a temporary store just for the upgrade. Built under the claim above, so
+            // whether the store still needs it is decided again there: another process may have
+            // migrated it while this one waited for its claims, and then there is nothing to do
+            // and nothing to connect for.
+            let (upgrade_store, upgrade_opening) =
                 create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
                     .await?;
-            store
-                .hold_to_rewrite()
-                .await
-                .forward_any::<RepositoryError>("claiming the mutable store for its migration")?
-        };
-
-        // Drop existing mutable store so upgrade has sole ownership of on-disk data
-        drop(mutable_store);
-
-        // Create a temporary store just for the upgrade. Built under the claim above, so
-        // whether the store still needs it is decided again there: another process may have
-        // migrated it while this one waited for its claims, and then there is nothing to do
-        // and nothing to connect for.
-        let (upgrade_store, upgrade_opening) =
-            create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                .await?;
-        if upgrade_store.needs_upgrade() {
-            let remote_conn = resolved_remote_for_upgrade
+            if upgrade_store.needs_upgrade() {
+                let remote_conn = resolved_remote_for_upgrade
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(|| {
@@ -2538,152 +3934,173 @@ pub async fn load_and_connect_with_token(
                         "Unable to upgrade local store to current client, need a connection to server",
                     )
                 })?;
-            crate::store::mutable::upgrade(
-                &upgrade_store,
-                immutable_store.clone(),
-                Some(remote_conn),
-                repository,
-            )
-            .await
-            .forward::<RepositoryError>("Failed to create local store")?;
-        }
-        drop((upgrade_store, upgrade_opening));
-
-        // Re-create to read back the migrated data
-        let (mutable_store, reopening) =
-            create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                .await?;
-        // Released only once the re-created store exists, so the directory is never
-        // unclaimed between the rewrite and the store that reads it back.
-        drop((migrating, reopening));
-        lore_debug!("Upgraded local mutable store");
-        mutable_store as Arc<dyn MutableStore>
-    } else {
-        mutable_store
-    };
-
-    // If the mutable store upgrade already forced resolution, we can use the resolved
-    // connection to refresh the config with the authoritative remote/identity values.
-    if let Some(Ok(ref remote_conn)) = resolved_remote_for_upgrade {
-        let remote_url = remote_conn.remote_url();
-        let identity = remote_conn.identity();
-        if !remote_url.is_empty()
-            && (remote_url != config.remote_url.as_deref().unwrap_or_default()
-                || identity != config.identity.as_deref().unwrap_or_default())
-        {
-            if !remote_url.is_empty() {
-                config.remote_url = Some(remote_url.to_string());
-            }
-            if !identity.is_empty() {
-                config.identity = Some(identity.to_string());
-            }
-            if matches!(access, RepositoryAccess::ReadWrite) && !global.dry_run() {
-                let _ = save_config(config_path.as_path(), &config).await;
-            }
-        }
-    }
-
-    // Recover or generate instance ID if the instance file was missing.
-    // A zero instance_id means recovery is needed — unless another process recovered it
-    // while this one waited for the repository lock, so the file is read again under it.
-    let instance_id = if instance_id.is_zero() {
-        crate::instance::InstanceId::read_from_file(instance_path.clone())
-            .ok()
-            .filter(|id| !id.is_zero())
-            .unwrap_or(instance_id)
-    } else {
-        instance_id
-    };
-    let instance_id = if instance_id.is_zero() {
-        let recovered = Box::pin(crate::instance::recover_instance_id(
-            repository,
-            mutable_store.clone(),
-            immutable_store.clone(),
-            &path.display().to_string(),
-        ))
-        .await;
-        let id = recovered.unwrap_or_else(|| {
-            lore_debug!("No matching instance found, generating new instance ID");
-            crate::instance::InstanceId::generate()
-        });
-        // A dry run uses the ID for this call only. A later command recovers the same ID or
-        // generates its own, and registers it.
-        if !global.dry_run() {
-            id.write_to_file(instance_path)
+                crate::store::mutable::upgrade(
+                    &upgrade_store,
+                    immutable_store.clone(),
+                    Some(remote_conn),
+                    repository,
+                )
                 .await
-                .internal("Failed to write local repository state: failed to write instance ID")?;
+                .forward::<RepositoryError>("Failed to create local store")?;
+            }
+            drop((upgrade_store, upgrade_opening));
+
+            // Re-create to read back the migrated data
+            let (mutable_store, reopening) =
+                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
+                    .await?;
+            // Released only once the re-created store exists, so the directory is never
+            // unclaimed between the rewrite and the store that reads it back.
+            drop((migrating, reopening));
+            lore_debug!("Upgraded local mutable store");
+            mutable_store as Arc<dyn MutableStore>
+        } else {
+            mutable_store
+        };
+
+        // If the mutable store upgrade already forced resolution, we can use the resolved
+        // connection to refresh the config with the authoritative remote/identity values.
+        if let Some(Ok(ref remote_conn)) = resolved_remote_for_upgrade {
+            let remote_url = remote_conn.remote_url();
+            let identity = remote_conn.identity();
+            if !remote_url.is_empty()
+                && (remote_url != config.remote_url.as_deref().unwrap_or_default()
+                    || identity != config.identity.as_deref().unwrap_or_default())
+            {
+                if !remote_url.is_empty() {
+                    config.remote_url = Some(remote_url.to_string());
+                }
+                if !identity.is_empty() {
+                    config.identity = Some(identity.to_string());
+                }
+                if matches!(access, RepositoryAccess::ReadWrite) && !global.dry_run() {
+                    let _ = save_config(config_path.as_path(), &config).await;
+                }
+            }
         }
-        lore_debug!("Instance ID set to: {id}");
-        id
-    } else {
-        instance_id
-    };
 
-    // Load the mounted filesystem if this is a SWFS-backed instance
-    let filesystem: Option<Arc<dyn FilesystemProvider + 'static>> = if config.is_swfs() {
-        let mount_manager = MountManagerState::mount_manager().ok_or(RepositoryError::internal(
-            "Loading a SWFS repository without using the service",
-        ))?;
-        Some(
-            mount_manager
-                .get_mount_filesystem_provider(path)
-                .forward::<RepositoryError>("Unable to find mount for SWFS repository")?,
-        )
-    } else {
-        None
-    };
+        // Recover or generate instance ID if the instance file was missing.
+        // A zero instance_id means recovery is needed — unless another process recovered it
+        // while this one waited for the repository lock, so the file is read again under it.
+        let instance_id = if instance_id.is_zero() {
+            crate::instance::InstanceId::read_from_file(instance_path.clone())
+                .ok()
+                .filter(|id| !id.is_zero())
+                .unwrap_or(instance_id)
+        } else {
+            instance_id
+        };
+        let instance_id = if instance_id.is_zero() {
+            let recovered = Box::pin(crate::instance::recover_instance_id(
+                repository,
+                mutable_store.clone(),
+                immutable_store.clone(),
+                &path.display().to_string(),
+            ))
+            .await;
+            let id = recovered.unwrap_or_else(|| {
+                lore_debug!("No matching instance found, generating new instance ID");
+                crate::instance::InstanceId::generate()
+            });
+            // A dry run uses the ID for this call only. A later command recovers the same ID or
+            // generates its own, and registers it.
+            if !global.dry_run() {
+                id.write_to_file(instance_path).await.internal(
+                    "Failed to write local repository state: failed to write instance ID",
+                )?;
+            }
+            lore_debug!("Instance ID set to: {id}");
+            id
+        } else {
+            instance_id
+        };
 
-    // Keep the remote pending so local-only commands finish without waiting on the
-    // background connect. The upgrade path above already forced resolution when needed.
-    let remote_state = match (resolved_remote_for_upgrade, remote) {
-        (Some(resolved), _) => RemoteState::from_result(resolved),
-        (None, Ok(remote_fut)) => RemoteState::Pending(remote_fut),
-        (None, Err(err)) => RemoteState::from_result(Err(err)),
-    };
-    let repository = RepositoryContext::new_with_state(
-        Some(RepositoryPaths::new(path.to_path_buf(), dot_path.clone())),
-        immutable_store,
-        mutable_store,
-        repository,
-        instance_id,
-        remote_state,
-        filter,
-        filesystem,
-    );
-    let repository = match repo_lock {
-        Some((lock, stores)) => repository.with_repository_lock(lock, stores),
-        None => repository,
-    };
-    let repository = match write_token {
-        Some(token) => repository.with_write_token(token),
-        None => repository,
-    };
+        // Load the mounted filesystem if this is a virtually-backed instance (SWFS or FUSE)
+        let filesystem: Option<Arc<dyn FilesystemProvider + 'static>> =
+            if config.vfs_type().is_virtual() {
+                let mount_manager = MountManagerState::mount_manager().ok_or_else(|| {
+                RepositoryError::internal(format!(
+                    "Loading a {} repository without using the service; run `lore service start`",
+                    config.vfs_type()
+                ))
+            })?;
+                Some(
+                    mount_manager
+                        .filesystem_provider(path)
+                        .forward_any::<RepositoryError>("Unable to find mount for repository")?,
+                )
+            } else {
+                None
+            };
 
-    // For now all commands act on local storage by default
-    // Commit command will look at the global flag and set this explicitly
-    repository.set_disable_upload(true);
+        let filter = match filter {
+            Some(filter) => filter,
+            None => load_held_filter(filesystem.as_deref(), &dot_path).await?,
+        };
 
-    repository.set_disable_cache(!(global.cache() || config.is_swfs()));
-    let config_file = config.file.unwrap_or_default();
-    repository.set_direct_file_write(config_file.direct_write.unwrap_or_default());
+        // Keep the remote pending so local-only commands finish without waiting on the
+        // background connect. The upgrade path above already forced resolution when needed.
+        let remote_state = match (resolved_remote_for_upgrade, remote) {
+            (Some(resolved), _) => RemoteState::from_result(resolved),
+            (None, Ok(remote_fut)) => RemoteState::Pending(remote_fut),
+            (None, Err(err)) => RemoteState::from_result(Err(err)),
+        };
+        let repository = RepositoryContext::new_with_state(
+            Some(RepositoryPaths::new(path.to_path_buf(), dot_path.clone())),
+            immutable_store,
+            mutable_store,
+            repository,
+            instance_id,
+            remote_state,
+            filter,
+            filesystem,
+        );
+        let repository = match repo_lock {
+            Some((lock, stores)) => repository.with_repository_lock(lock, stores),
+            None => repository,
+        };
+        let repository = repository
+            .with_memory_records(memory_records)
+            .holding_background_flush(global.no_background_flush());
+        let repository = match write_token {
+            Some(token) => repository.with_write_token(token),
+            None => repository,
+        };
 
-    if global.local() {
+        // For now all commands act on local storage by default
+        // Commit command will look at the global flag and set this explicitly
         repository.set_disable_upload(true);
+
+        repository.set_disable_cache(cache_disabled(global, &config));
+        let config_file = config.file.unwrap_or_default();
+        repository.set_direct_file_write(config_file.direct_write.unwrap_or_default());
+        repository.set_prefetch_tree(
+            config
+                .sync
+                .as_ref()
+                .and_then(|sync| sync.prefetch_tree)
+                .unwrap_or_default(),
+        );
+
+        if global.local() {
+            repository.set_disable_upload(true);
+        }
+
+        let repository = Arc::new(repository);
+
+        // Instance registration and lazy anchor migrations only run in write-mode
+        // contexts — read-only commands shouldn't mutate persistent state during
+        // load_and_connect. A read-only invocation that hits a repository needing
+        // registration/migration simply defers the work to the next write command.
+        // A dry run defers it too: its store discards the migrated anchors, so the
+        // migration would remove the legacy anchor files the anchors are read from.
+        if repository.try_write_token().is_some() && !global.dry_run() {
+            register_instance_and_migrate_anchors(&repository, instance_id, path, &dot_path)
+                .await?;
+        }
+
+        Ok(repository)
     }
-
-    let repository = Arc::new(repository);
-
-    // Instance registration and lazy anchor migrations only run in write-mode
-    // contexts — read-only commands shouldn't mutate persistent state during
-    // load_and_connect. A read-only invocation that hits a repository needing
-    // registration/migration simply defers the work to the next write command.
-    // A dry run defers it too: its store discards the migrated anchors, so the
-    // migration would remove the legacy anchor files the anchors are read from.
-    if repository.try_write_token().is_some() && !global.dry_run() {
-        register_instance_and_migrate_anchors(&repository, instance_id, path, &dot_path).await?;
-    }
-
-    Ok(repository)
 }
 
 /// The write-mode part of [`load_and_connect_with_token`]: registers the
@@ -2763,7 +4180,9 @@ async fn register_instance_and_migrate_anchors(
     }
 
     if migrated_current || migrated_staged {
-        repository.flush(true).await?;
+        repository
+            .flush(lore_storage::FlushOptions::SYNC_DATA)
+            .await?;
     }
 
     if migrated_current {
@@ -2814,37 +4233,174 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|segment| !segment.is_empty() && !segment.starts_with('.'))
 }
 
+/// Whether a context for an instance with `config` leaves fetched content out of the local
+/// store: unless the command asks to cache or the config's `[store] cache_payloads` does, only
+/// virtual instances keep it, since their files are read back through the store rather than
+/// from disk.
+#[lore_macro::test_pub]
+fn cache_disabled(global: &LoreGlobalArgs, config: &RepositoryConfig) -> bool {
+    let cache_payloads = config
+        .store
+        .as_ref()
+        .and_then(|store| store.cache_payloads)
+        .unwrap_or_default();
+    !(global.cache() || config.vfs_type().is_virtual() || cache_payloads)
+}
+
+/// The stores of the shared store `config` names, opened and claimed for the creation of the
+/// instance `instance_id` of `repository` at `path`. Refuses the creation with `InvalidArguments`
+/// while a virtual instance is registered at `path`, as registering it would, before anything is
+/// written there. `None` where `config` names no shared store, or one that can't be found yet,
+/// which holds no other registration.
+async fn open_shared_stores_for_creation(
+    config: &RepositoryConfig,
+    repository: RepositoryId,
+    instance_id: InstanceId,
+    path: &Path,
+) -> Result<Option<ClaimedStores>, RepositoryError> {
+    let Ok(Some(store)) = crate::shared_store::get_shared_store_path_for_repo(config).await else {
+        return Ok(None);
+    };
+    let (immutable_store, opening) =
+        create_immutable_store_at_path(store.clone(), ImmutableStoreCreateOptions::none(), true)
+            .await?;
+    let (immutable_store, mutable_store, stores) =
+        claim_opened_stores(immutable_store, opening, |immutable_store| {
+            create_mutable_store_at_path(store, immutable_store)
+        })
+        .await?;
+    let registry = Arc::new(RepositoryContext::new_server_context(
+        immutable_store.clone(),
+        mutable_store.clone(),
+        repository,
+        allow_all_repositories(),
+    ));
+    let state = resolve().forward::<RepositoryError>("resolving the external root")?;
+    crate::instance::refuse_registered_virtual_instance_at(
+        &registry,
+        &state,
+        instance_id,
+        &path.display().to_string(),
+    )
+    .await
+    .forward::<RepositoryError>("checking the instances registered at the path")?;
+    Ok(Some((immutable_store, mutable_store, stores)))
+}
+
+/// Creates the external directory of the new virtual instance `instance_id` in the external root a
+/// resolution finds, as [`create_external_dir`] does, and answers it as its mount records it.
+/// Blocking.
+fn create_external_record(
+    instance_id: InstanceId,
+) -> Result<Arc<MountRecord>, crate::global::external_dir::ExternalDirError> {
+    let state = resolve()?;
+    Ok(Arc::new(MountRecord {
+        external_dir: create_external_dir(&state, instance_id)?,
+        global: crate::global::external_dir::canonical_global(&state.global)?,
+    }))
+}
+
+/// Creates a new instance of the repository `repository` at `path`, with `default_branch` as its
+/// default branch, writing through `token`. The mount of a new SWFS instance, a cold path, is
+/// boxed, so its future doesn't set the size of every creation, and so of every command's
+/// dispatch.
 pub async fn create_local(
     path: &Path,
     token: &RepositoryWriteToken,
     repository: RepositoryId,
     default_branch: BranchId,
     default_branch_name: String,
-    config: RepositoryConfig,
+    mut config: RepositoryConfig,
     no_tracking: bool,
 ) -> Result<Arc<RepositoryContext>, RepositoryError> {
     require_text_root(path)?;
     let instance_id = InstanceId::generate();
+    #[cfg(target_os = "linux")]
+    let mount_point_preexisted = path.exists();
 
+    // A FUSE mount serves the instance's stores, so it is mounted once they hold the instance.
+    let fuse_mount_manager = if config.vfs_type() == VfsType::Fuse {
+        if !cfg!(target_os = "linux") {
+            return Err(RepositoryError::internal(
+                "FUSE instances are only supported on Linux",
+            ));
+        }
+        if let Some(vfs) = config.vfs.as_mut()
+            && vfs.base_time.is_none()
+        {
+            vfs.base_time = Some(util::time::timestamp());
+        }
+        Some(
+            MountManagerState::mount_manager().ok_or(RepositoryError::internal(
+                "Attempting to create a virtual-filesystem instance outside the service",
+            ))?,
+        )
+    } else {
+        None
+    };
+
+    let swfs_mount_manager = if fuse_mount_manager.is_none() && config.vfs_type().is_virtual() {
+        Some(
+            MountManagerState::mount_manager().ok_or(RepositoryError::internal(
+                "Attempting to create a virtual-filesystem instance outside the service",
+            ))?,
+        )
+    } else {
+        None
+    };
+    if config.vfs_type().is_virtual() {
+        lore_base::lore_spawn_blocking!(
+            crate::global::external_dir::access::require_shared_for_caller
+        )
+        .await
+        .internal("taking access to the external root")?
+        .forward::<RepositoryError>("taking access to the external root")?;
+    }
+    let in_memory = no_tracking || execution_context().globals().in_memory();
+    let shared_stores = if in_memory {
+        None
+    } else {
+        open_shared_stores_for_creation(&config, repository, instance_id, path).await?
+    };
+    let external = if config.vfs_type().is_virtual() {
+        Some(
+            lore_base::lore_spawn_blocking!(move || create_external_record(instance_id))
+                .await
+                .internal("creating the external directory")?
+                .forward::<RepositoryError>("Unable to create external directory")?,
+        )
+    } else {
+        None
+    };
     let dotpath;
     let filesystem_provider: Option<Arc<dyn FilesystemProvider + 'static>>;
-    if config.is_swfs() {
-        let mount_manager = MountManagerState::mount_manager().ok_or(RepositoryError::internal(
-            "Attempting to create an SWFS instance outside the service",
-        ))?;
-        dotpath = mount_manager
-            .create_mount(path, &config, repository, instance_id)
+    match (&external, &swfs_mount_manager) {
+        (Some(external), Some(mount_manager)) => {
+            dotpath = Box::pin(mount_manager.swfs().create_mount(
+                path,
+                &config,
+                repository,
+                (instance_id, external.clone()),
+            ))
             .await
-            .forward::<RepositoryError>("Failed to create mount for SWFS instance")?;
-        filesystem_provider = Some(
-            mount_manager
-                .get_mount_filesystem_provider(path)
-                .forward::<RepositoryError>("Failed to get filesystem provider for fresh mount")?,
-        );
-    } else {
-        dotpath = path.join(DOT_LORE);
-        filesystem_provider = None;
-    };
+            .forward_any::<RepositoryError>("Failed to create mount for instance")?;
+            filesystem_provider = Some(
+                mount_manager
+                    .filesystem_provider(path)
+                    .forward_any::<RepositoryError>(
+                        "Failed to get filesystem provider for fresh mount",
+                    )?,
+            );
+        }
+        (Some(external), None) => {
+            dotpath = external.external_dir.join(DOT_LORE);
+            filesystem_provider = None;
+        }
+        (None, _) => {
+            dotpath = path.join(DOT_LORE);
+            filesystem_provider = None;
+        }
+    }
     let idpath = dotpath.join(ID);
 
     /*if dotpath.exists() {
@@ -2887,14 +4443,32 @@ pub async fn create_local(
     // write mutex held for the duration of setup. The stores are claimed for
     // the same duration: creation takes no repository lock, and the writes
     // below run inside this claim rather than each taking one of its own.
-    let in_memory = no_tracking || execution_context().globals().in_memory();
-    let (immutable_store, mutable_store, stores) = if in_memory {
-        let (imm, mut_) = create_client_memory_stores().await?;
+    let records_location = records_location(&config, in_memory);
+    if records_location == RecordsLocation::DotDirectory {
+        crate::records::mark_new_instance(&dotpath, token)
+            .await
+            .internal("Failed to write local repository state: failed to mark the records")?;
+    }
+    let (immutable_store, mutable_store, stores, memory_records) = if in_memory {
+        let created = InMemoryStores::create().await?;
         if !no_tracking {
-            cache_in_memory_stores(dotpath.clone(), imm.clone(), mut_.clone());
+            cache_in_memory_stores(dotpath.clone(), created.clone());
         }
-        let stores = claim_stores(&imm, &mut_).await?;
-        (imm, mut_, stores)
+        let stores = claim_stores(&created.immutable, &created.mutable).await?;
+        (
+            created.immutable,
+            created.mutable,
+            stores,
+            (records_location == RecordsLocation::Memory).then_some(created.records),
+        )
+    } else if let Some((immutable_store, mutable_store, stores)) = shared_stores {
+        refuse_local_mutable_store(&dotpath)?;
+        (
+            immutable_store,
+            mutable_store as Arc<dyn MutableStore>,
+            stores,
+            None,
+        )
     } else {
         crate::shared_store::ensure_shared_store_for_repo(&config)
             .await
@@ -2919,27 +4493,27 @@ pub async fn create_local(
             immutable_store,
             mutable_store as Arc<dyn MutableStore>,
             stores,
+            None,
         )
     };
-    let repository = Arc::new(
-        RepositoryContext::new(RepositoryContextCreationArgs {
-            paths: Some(RepositoryPaths::new(path.to_path_buf(), dotpath.clone())),
-            immutable_store,
-            mutable_store,
-            id: repository,
-            instance_id,
-            remote: Err(ProtocolError::from(NoRemote)),
-            filter: Arc::default(),
-            filesystem_provider,
-        })
-        .with_store_hold(stores)
-        .with_write_token(token.share()),
-    );
+    let repository = RepositoryContext::new(RepositoryContextCreationArgs {
+        paths: Some(RepositoryPaths::new(path.to_path_buf(), dotpath.clone())),
+        immutable_store,
+        mutable_store,
+        id: repository,
+        instance_id,
+        remote: Err(ProtocolError::from(NoRemote)),
+        filter: Arc::default(),
+        filesystem_provider,
+    })
+    .with_store_hold(stores)
+    .with_write_token(token.share());
+    let repository = Arc::new(repository.with_memory_records(memory_records));
 
     // Register instance in the mutable store
     crate::instance::register_instance(&repository, instance_id, &path.display().to_string())
         .await
-        .forward::<RepositoryError>("Failed to create local store")?;
+        .forward::<RepositoryError>("registering the new instance")?;
 
     // Generate default branch. When using a shared global mutable store, the
     // branch may already exist from another instance — skip creation in that case.
@@ -2975,10 +4549,51 @@ pub async fn create_local(
 
     // Written before returning, since clone drops this handle and loads the
     // repository afresh from disk; synced only under `--sync-data`.
-    let sync_data = crate::runtime::try_execution_context()
-        .is_some_and(|context| context.globals().sync_data());
-    repository.flush(sync_data).await?;
+    let options = crate::runtime::try_execution_context()
+        .map_or_default(|context| context.globals().flush_options());
+    repository.flush(options).await?;
 
+    #[cfg(target_os = "linux")]
+    if let Some(mount_manager) = fuse_mount_manager {
+        // The mount serves reads through this context until its first swap.
+        repository.set_disable_cache(cache_disabled(execution_context().globals(), &config));
+        if let Err(error) = mount_manager
+            .fuse()
+            .create_mount(
+                repository.clone(),
+                path,
+                &config,
+                (
+                    instance_id,
+                    external.clone().ok_or_else(|| {
+                        RepositoryError::internal("a FUSE instance has no external directory")
+                    })?,
+                ),
+            )
+            .await
+        {
+            // The caller gets no instance id to undo, so the instance is undone here.
+            if let Err(abandon) = mount_manager
+                .fuse()
+                .abandon_clone(path, instance_id, !mount_point_preexisted)
+                .await
+            {
+                lore_warn!(
+                    "Failed to undo the FUSE instance at {}: {abandon}",
+                    path.display()
+                );
+            }
+            return Err(error)
+                .forward_any::<RepositoryError>("Failed to create mount for instance");
+        }
+        let provider = mount_manager
+            .filesystem_provider(path)
+            .forward_any::<RepositoryError>("Failed to get filesystem provider for fresh mount")?;
+        return Ok(Arc::new(RepositoryContext {
+            file_system: provider,
+            ..repository.inherited()
+        }));
+    }
     Ok(repository)
 }
 
@@ -2999,9 +4614,50 @@ pub fn load_filter(root_path: &Path) -> Result<Arc<filter::Filter>, RepositoryEr
         }
     }
 
-    let view_path = get_dot_lore_path(root_path)?.join(VIEW_FILTER);
-    let filter = filter::load(&ignore_path, &view_path)
-        .forward::<RepositoryError>("Failed to load repository filter")?;
+    let dot_path =
+        get_dot_lore_path(root_path).forward::<RepositoryError>("finding the Lore directory")?;
+    let filter = filter::load_with_instance_ignore(
+        &ignore_path,
+        dot_path.join(INSTANCE_IGNORE),
+        dot_path.join(VIEW_FILTER),
+    )
+    .forward::<RepositoryError>("Failed to load repository filter")?;
+    Ok(Arc::new(filter))
+}
+
+/// The filter of a virtual clone whose working tree `provider` serves: its ignore file read from
+/// the provider, since the service never reads through its own mount, then the instance's own
+/// ignore rules and its view from `dot_path`, as [`load_filter`] loads an ordinary clone's. An
+/// ignore file the provider holds and cannot read fails the load, as one that cannot be understood
+/// does: without its rules a walk would take in everything it keeps out. Its content is made
+/// local whenever the provider takes a revision, so a command run offline reads it.
+async fn load_held_filter(
+    provider: Option<&dyn FilesystemProvider>,
+    dot_path: &Path,
+) -> Result<Arc<filter::Filter>, RepositoryError> {
+    let mut ignore = None;
+    if let Some(provider) = provider {
+        for name in [DOT_LOREIGNORE, DOT_URCIGNORE] {
+            if let Some(bytes) = provider
+                .read_held_file(&RelativePath::new_from_clean_parts(name, ""))
+                .await
+                .forward_any_with::<RepositoryError, _>(|| {
+                    format!("Failed to read the FUSE instance's {name}")
+                })?
+            {
+                ignore = Some((bytes, name));
+                break;
+            }
+        }
+    }
+    let filter = filter::load_with_instance_ignore_from(
+        ignore
+            .as_ref()
+            .map(|(bytes, name)| (bytes.as_ref(), Path::new(*name))),
+        dot_path.join(INSTANCE_IGNORE),
+        dot_path.join(VIEW_FILTER),
+    )
+    .forward::<RepositoryError>("Failed to load repository filter")?;
     Ok(Arc::new(filter))
 }
 
@@ -3033,10 +4689,7 @@ async fn branch_switch_create(
         branch::name(&metadata).forward::<RepositoryError>("Failed to load branch metadata")?;
     let branch_category = branch::default_category();
     let stack = branch::stack(&metadata);
-    let parent = stack
-        .first()
-        .map(|parent| parent.branch)
-        .unwrap_or_default();
+    let parent = stack.first().map_or_default(|parent| parent.branch);
 
     if !parent.is_zero() && !branch::exist_local(repository.clone(), parent).await {
         let remote = repository
@@ -3114,12 +4767,10 @@ pub async fn branch_switch(
     branch: String,
     options: BranchSwitchOptions,
 ) -> Result<Hash, RepositoryError> {
-    if options.reset && !options.bare && repository.file_system().holds_state() {
-        return Err(crate::fs::hold::refused("reset local changes in a branch switch").into());
-    }
     let context = execution_context();
     let global = context.globals();
 
+    let by_id = Context::from_str(&branch).is_ok();
     let branch = branch::resolve(repository.clone(), branch.as_str())
         .await
         .forward::<RepositoryError>("Invalid branch")?;
@@ -3174,6 +4825,10 @@ pub async fn branch_switch(
         }
     }
 
+    if by_id && !global.dry_run() {
+        branch::cache_name_mapping(repository.clone(), branch.id, branch_name).await;
+    }
+
     if !options.bare {
         // Synchronize state to the current local branch latest
         let sync_options = SyncOptions {
@@ -3217,31 +4872,27 @@ pub async fn branch_switch(
             .await
             .forward::<RepositoryError>("Failed to serialize repository anchor")?;
 
+        // The sync above rebased the staged anchor. A bare switch runs none, and leaves the working
+        // tree on the previous revision.
         if global.force() {
             let _ = crate::instance::delete_staged_anchor(&repository).await;
-        } else {
-            state::rebase_staged_anchor(repository.clone(), branch_signature, false)
+        } else if options.bare {
+            with_operation::<_, RepositoryError, _>(repository.file_system(), async |operation| {
+                state::rebase_staged_anchor(
+                    repository.clone(),
+                    &operation,
+                    branch_signature,
+                    false,
+                    false,
+                )
                 .await
-                .forward::<RepositoryError>("Failed to rebase staged anchor")?;
+                .forward::<RepositoryError>("Failed to rebase staged anchor")
+            })
+            .await?;
         }
 
         if branch_location == LoreBranchLocation::Remote {
             branch::store_last_sync(repository.clone(), branch.id, branch_latest_local).await;
-        }
-
-        // Restore the name-to-id mapping for the branch to ensure it shows up in the local branch list.
-        let mapped = branch::load_name_to_id_local(repository.clone(), branch_name)
-            .await
-            .unwrap_or_default();
-        if mapped != Context::default() && mapped != branch.id && !global.force() {
-            return Err(RepositoryError::internal(
-                "Given branch's name is already used by another branch",
-            ));
-        }
-        if mapped == Context::default() || global.force() {
-            branch::store_name_to_id(repository.clone(), branch.id, &branch_name)
-                .await
-                .forward::<RepositoryError>("restoring name-to-id mapping")?;
         }
 
         if !options.bare {
@@ -3566,6 +5217,7 @@ async fn layer_branch_switch(
     let global = context.globals();
 
     let mut layer_updates: Vec<(RepositoryId, String, Hash)> = Vec::new();
+    let mut layer_times = Vec::new();
 
     for (layer, layer_repository) in layers {
         // Check for uncommitted staged changes in layer
@@ -3736,7 +5388,7 @@ async fn layer_branch_switch(
 
         // Sync layer files from current to target revision
         if layer_revision != layer.current {
-            let target_path = RelativePath::new_from_initial_path(layer.target_path.as_str())
+            let mount_path = RelativePath::new_from_initial_path(layer.target_path.as_str())
                 .forward::<RepositoryError>("Failed to switch branch in layer")?;
             let source_path = RelativePath::new_from_initial_path(layer.source_path.as_str())
                 .forward::<RepositoryError>("Failed to switch branch in layer")?;
@@ -3753,22 +5405,26 @@ async fn layer_branch_switch(
                 ..Default::default()
             };
 
-            if let Err(err) = Box::pin(layer::sync(
+            let modified_times = match Box::pin(layer::sync(
                 layer_repository.clone(),
-                layer_repository,
+                layer_repository.clone(),
                 layer_current,
                 layer_target,
-                target_path.clone(),
+                mount_path.clone(),
                 source_path,
                 sync_options,
             ))
             .await
             {
-                lore_warn!("Failed to sync layer {}: {err}", layer.repository);
-                continue;
-            }
+                Ok(modified_times) => modified_times,
+                Err(err) => {
+                    lore_warn!("Failed to sync layer {}: {err}", layer.repository);
+                    continue;
+                }
+            };
 
             layer_updates.push((layer.repository, layer.target_path.clone(), layer_revision));
+            layer_times.push((layer_repository, modified_times));
         }
     }
 
@@ -3780,6 +5436,9 @@ async fn layer_branch_switch(
     layer::store_layer_current_batch(repository.clone(), token, &batch)
         .await
         .forward::<RepositoryError>("Failed to switch branch in layer")?;
+    for (layer_repository, modified_times) in layer_times {
+        modified_times.store(layer_repository).await;
+    }
 
     Ok(())
 }
@@ -3829,7 +5488,11 @@ pub async fn list_local(
 ) -> Result<impl tokio_stream::Stream<Item = Context>, RepositoryError> {
     let stream = repository
         .read_mutable_store()
-        .list(RepositoryId::default(), KeyType::RepositoryId)
+        .list(
+            RepositoryId::default(),
+            KeyType::RepositoryId,
+            ReadConsistency::Strong,
+        )
         .await
         .forward::<RepositoryError>("Failed to store repository metadata")?;
 
@@ -3903,6 +5566,9 @@ pub async fn metadata_store_hash(
         .forward::<RepositoryError>("Failed to store repository metadata")
 }
 
+/// The built-in keys of the repository metadata blob `metadata` names. `description` is
+/// optional: absent, or holding bytes that aren't UTF-8, it reads as empty, so a metadata write
+/// that drops it leaves the repository readable. Every other key is required.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,
@@ -3918,8 +5584,7 @@ pub async fn metadata(
             .to_string(),
         description: metadata
             .get_string(DESCRIPTION)
-            .forward::<RepositoryError>("Failed to deserialize repository metadata")?
-            .to_string(),
+            .map_or_default(str::to_string),
         default_branch: metadata
             .get_context(DEFAULT_BRANCH)
             .forward::<RepositoryError>("Failed to deserialize repository metadata")?,
@@ -3958,18 +5623,126 @@ pub async fn store_name_to_id(
         .forward::<RepositoryError>("Failed to store repository metadata")
 }
 
-pub async fn delete_name_to_id(
+/// The outcome of [`bind_name_to_id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameBind {
+    /// The name was unbound, and the call bound it to the ID.
+    Bound,
+    /// The name already mapped to the ID, and is left as it is.
+    AlreadyBound,
+    /// The name maps to this other ID, and is left as it is.
+    HeldByOther(RepositoryId),
+}
+
+/// Binds `name` to `id` with a compare-and-swap of the name's mapping, only when the name is
+/// unbound or already bound to `id`. A zero `id` fails with [`InvalidArguments`].
+pub async fn bind_name_to_id(
     repository: Arc<RepositoryContext>,
     name: impl AsRef<str>,
+    id: RepositoryId,
+) -> Result<NameBind, RepositoryError> {
+    if id.is_zero() {
+        return Err(RepositoryError::from(InvalidArguments {
+            reason: format!(
+                "the repository id binding the name {} is zero",
+                name.as_ref()
+            ),
+        }));
+    }
+    let value = Hash::from_context(id.into());
+    let held = swap_name_to_id(repository, name.as_ref(), Hash::default(), value).await?;
+    Ok(if held.is_zero() {
+        NameBind::Bound
+    } else if held == value {
+        NameBind::AlreadyBound
+    } else {
+        NameBind::HeldByOther(RepositoryId::from(held.to_context()))
+    })
+}
+
+/// Clears the mapping of `name` with a compare-and-swap, only when it still maps to `id`. A
+/// mapping to another ID, or none, is left as it is.
+pub async fn unbind_name_to_id(
+    repository: Arc<RepositoryContext>,
+    name: impl AsRef<str>,
+    id: RepositoryId,
 ) -> Result<(), RepositoryError> {
-    let (key, key_type) = mutable_name_key(repository.salt(), ID, name.as_ref());
+    let expected = Hash::from_context(id.into());
+    swap_name_to_id(repository, name.as_ref(), expected, Hash::default()).await?;
+    Ok(())
+}
+
+/// Swaps the mapping of `name` from `expected` to `value`, answering the value the mapping held.
+/// An unbound name holds zero.
+async fn swap_name_to_id(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+    expected: Hash,
+    value: Hash,
+) -> Result<Hash, RepositoryError> {
+    let (key, key_type) = mutable_name_key(repository.salt(), ID, name);
     let handle = repository
         .try_write_mutable_store()
         .ok_or_else(|| RepositoryError::from(WriteRequired))?;
     handle
-        .store(RepositoryId::default(), key, Hash::default(), key_type)
+        .compare_and_swap(RepositoryId::default(), key, expected, value, key_type)
         .await
-        .forward::<RepositoryError>("Failed to store repository metadata")
+        .forward_with::<RepositoryError, _>(|| format!("swapping the id of repository name {name}"))
+}
+
+/// The outcome of [`metadata_set_name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataSwap {
+    /// The repository's metadata pointer refers to this blob, the copy with the new name.
+    Updated(Hash),
+    /// The metadata pointer held `current`, neither the expected hash nor the copy, and is left as
+    /// it is. A zero `current` means the repository has no metadata. Another key, or the name, may
+    /// have changed: the name in the blob `current` names tells which.
+    Lost { current: Hash },
+}
+
+/// Writes a copy of the metadata blob `expected` with `name` as its name and every other key
+/// kept, and swaps the repository's metadata pointer from `expected` to the copy. A pointer that
+/// already refers to the copy counts as updated. A zero `expected` fails with
+/// [`RepositoryNotFound`], and a copy larger than the metadata size limit with [`Oversized`].
+pub async fn metadata_set_name(
+    repository: Arc<RepositoryContext>,
+    expected: Hash,
+    name: impl AsRef<str>,
+) -> Result<MetadataSwap, RepositoryError> {
+    if expected.is_zero() {
+        return Err(RepositoryError::from(RepositoryNotFound {
+            repository: repository.id.to_string(),
+        }));
+    }
+    let handle = repository
+        .try_write_mutable_store()
+        .ok_or_else(|| RepositoryError::from(WriteRequired))?;
+    let updated = {
+        let mut metadata =
+            Metadata::deserialize(repository.clone(), expected)
+                .await
+                .forward::<RepositoryError>("reading the repository metadata to rename")?;
+        metadata
+            .set_string(NAME, name.as_ref())
+            .forward::<RepositoryError>("setting the repository name")?;
+        let options = crate::immutable::write_options_from_repository(repository.clone())
+            .with_local_cache_priority();
+        metadata
+            .serialize_borrowed(repository.clone(), options)
+            .await
+            .forward::<RepositoryError>("writing the renamed repository metadata")?
+    };
+    let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
+    let current = handle
+        .compare_and_swap(repository.id, key, expected, updated, key_type)
+        .await
+        .forward::<RepositoryError>("swapping the repository metadata pointer")?;
+    if current == expected || current == updated {
+        Ok(MetadataSwap::Updated(updated))
+    } else {
+        Ok(MetadataSwap::Lost { current })
+    }
 }
 
 pub async fn id_from_name(
@@ -3991,7 +5764,8 @@ pub fn repository_id(repository_path: impl AsRef<str>) -> Result<RepositoryId, R
         return Err(RepositoryError::internal("Invalid repository path"));
     };
 
-    let dot_path = get_dot_lore_path(&path)?;
+    let dot_path =
+        get_dot_lore_path(&path).forward::<RepositoryError>("finding the Lore directory")?;
     let id_path = dot_path.join(ID);
 
     Ok(read_id_from_file(id_path).internal("Repository not found")?)
@@ -4002,7 +5776,8 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
         return Err(RepositoryError::internal("Invalid repository path"));
     };
 
-    let dot_path = get_dot_lore_path(&path)?;
+    let dot_path =
+        get_dot_lore_path(&path).forward::<RepositoryError>("finding the Lore directory")?;
     let config_path = dot_path.join(CONFIG);
 
     let Ok(config) = load_config(config_path) else {
@@ -4012,28 +5787,29 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
     Ok(config.remote_url.unwrap_or_default())
 }
 
-/// Run a full eviction and compaction pass over the repository's store with the caps in its
-/// configuration, with the whole index loaded for eviction.
+/// Run a full eviction and compaction pass over the repository's store with the caps it
+/// collects to, with the whole index loaded for eviction.
 pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
     let dot_path = repository.dot_dir_path()?;
     let config_path = dot_path.join(CONFIG);
 
     let config = load_config(config_path.as_path())?;
-    let config_store = config.store.as_ref();
 
     // Collecting evicts and compacts the store's files, which no dry run may change.
     if crate::runtime::try_execution_context().is_some_and(|context| context.globals().dry_run()) {
         return Ok(());
     }
 
+    let (_, options) = immutable_store_path_and_options(
+        &config,
+        dot_path,
+        config.store.clone().unwrap_or_default().to_options(),
+    )
+    .await?;
     let sync_data = crate::runtime::try_execution_context()
         .is_some_and(|context| context.globals().sync_data());
-    let max_size = config_store
-        .map(|config| config.max_size.unwrap_or_default())
-        .unwrap_or_default();
-    let max_capacity = config_store
-        .map(|config| config.max_capacity.unwrap_or_default())
-        .unwrap_or_default();
+    let max_size = options.max_size.unwrap_or_default();
+    let max_capacity = options.max_capacity.unwrap_or_default();
     if max_capacity > 0
         && let Err(err) = repository.immutable_store().load_index().await
     {

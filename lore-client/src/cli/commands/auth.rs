@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::DateTime;
 use clap::Args;
 use clap::Subcommand;
 use lore::auth::LoreAuthClearArgs;
@@ -77,6 +77,9 @@ pub struct AuthLoginArgs {
     /// Avoid opening a browser to login
     #[clap(long = "no-browser")]
     no_browser: bool,
+    /// Keep the stored login instead of logging in again while its session is valid
+    #[clap(long = "reuse-session", conflicts_with_all = ["token_type", "token", "client_id"])]
+    reuse_session: bool,
 }
 
 #[derive(Args)]
@@ -110,6 +113,9 @@ pub struct AuthInfoCliArgs {
     /// Include the current repository's access token in the output
     #[clap(long = "with-access-token")]
     with_access_token: bool,
+    /// Include the claims of the current repository's access token in the output
+    #[clap(long = "with-claims")]
+    with_claims: bool,
 }
 
 #[derive(Subcommand)]
@@ -205,6 +211,7 @@ pub fn handle_login_command(globals: LoreGlobalArgs, args: &AuthLoginArgs) -> u8
         let args = LoreAuthLoginInteractiveArgs {
             remote_url,
             no_browser: if args.no_browser { 1 } else { 0 },
+            reuse_session: args.reuse_session.into(),
         };
         run_command(globals, args.into(), callback) as u8
     }
@@ -257,6 +264,7 @@ fn resolve_identity_names(
             ),
             with_identity_token: 0,
             with_access_token: 0,
+            with_claims: 0,
         };
 
         run_command(globals.clone(), args.into(), callback);
@@ -355,13 +363,12 @@ pub fn handle_list_command(globals: LoreGlobalArgs, cli_args: &AuthListArgs) -> 
             );
         }
         if data.expires > 0
-            && let Some(time) = DateTime::from_timestamp_millis(data.expires as i64)
+            && let Some(time) = util::rfc2822_display(data.expires)
         {
             println!(
-                "  {}Expires:{} {}",
+                "  {}Expires:{} {time}",
                 CommonStyles::HEADERS,
-                anstyle::Reset,
-                time.to_rfc2822()
+                anstyle::Reset
             );
         }
         if !data.token.is_empty() {
@@ -424,9 +431,13 @@ pub fn handle_clear_command(globals: LoreGlobalArgs) -> u8 {
 }
 
 pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u8 {
+    let token_ids = Mutex::new(HashSet::new());
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::AuthUserInfo(data) => {
+                if token_ids.lock().contains(data.id.as_str()) {
+                    return;
+                }
                 println!(
                     "{}ID:{} {}",
                     CommonStyles::HEADERS,
@@ -441,6 +452,7 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
                 );
             }
             LoreEvent::AuthUserToken(user_token) => {
+                token_ids.lock().insert(user_token.id.to_string());
                 println!(
                     "{}ID:{} {}",
                     CommonStyles::HEADERS,
@@ -463,29 +475,47 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
                     println!("Service account");
                 }
                 if user_token.expires > 0
-                    && let Some(time) = DateTime::from_timestamp_millis(user_token.expires as i64)
+                    && let Some(time) = util::rfc2822_display(user_token.expires)
+                {
+                    println!("{}Expires:{} {time}", CommonStyles::HEADERS, anstyle::Reset);
+                }
+                if user_token.refresh_expires > 0
+                    && let Some(time) = util::rfc2822_display(user_token.refresh_expires)
                 {
                     println!(
-                        "{}Expires:{} {}",
+                        "{}Refreshable until:{} {time}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset
+                    );
+                } else if user_token.refreshable != 0 {
+                    println!("Refreshable");
+                }
+                if !user_token.token.is_empty() {
+                    println!(
+                        "{}Token:{} {}",
                         CommonStyles::HEADERS,
                         anstyle::Reset,
-                        time.to_rfc2822()
+                        user_token.token.as_str()
                     );
                 }
-                println!(
-                    "{}Token:{} {}",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    user_token.token.as_str()
-                );
             }
             LoreEvent::AuthIdentity(data) => {
-                println!(
-                    "{}Access Token:{} {}",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    data.token.as_str()
-                );
+                if !data.token.is_empty() {
+                    println!(
+                        "{}Access Token:{} {}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        data.token.as_str()
+                    );
+                }
+                if !data.claims.is_empty() {
+                    println!(
+                        "{}Access Token Claims:{}\n{}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        pretty_json(data.claims.as_str())
+                    );
+                }
             }
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
@@ -506,9 +536,17 @@ pub fn handle_info_command(globals: LoreGlobalArgs, args: &AuthInfoCliArgs) -> u
         ),
         with_identity_token: u8::from(args.with_identity_token),
         with_access_token: u8::from(args.with_access_token),
+        with_claims: u8::from(args.with_claims),
     };
 
     run_command(globals, api_args.into(), callback) as u8
+}
+
+/// `json` indented for reading, or as given when it does not parse.
+fn pretty_json(json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(json)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_else(|_| json.to_string())
 }
 
 pub fn handle_auth_commands(cmd: &AuthCommands, globals: LoreGlobalArgs) -> u8 {

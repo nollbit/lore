@@ -69,6 +69,11 @@ pub struct LoreCli {
     #[clap(global = true, long, action)]
     pub offline: bool,
 
+    /// Fail at once with exit code 55 where opening the instance would wait for another command or
+    /// process using it; retry later. Once the instance is open, the command runs as without it
+    #[clap(global = true, long, action)]
+    pub no_block: bool,
+
     /// Use remote data
     #[clap(global = true, long, action)]
     pub remote: bool,
@@ -105,7 +110,8 @@ pub struct LoreCli {
     #[clap(global = true, hide = true, long, action)]
     pub nocompress: bool,
 
-    /// Set the number of parallel storage connections (default 1, at most 10)
+    /// Set the number of parallel storage connections (default 1, at most 10; always 1 when
+    /// `LORE_UDS_SOCKET` names a socket)
     #[clap(global = true, long)]
     pub max_connections: Option<u32>,
 
@@ -140,9 +146,22 @@ pub struct LoreCli {
     #[clap(global = true, long = "no-gc", action)]
     no_gc: bool,
 
+    /// Leave the local stores' background index writes, eviction's included, until the command ends.
+    /// In the Lore service, the background writes of every other command on the same store wait
+    /// as well
+    #[clap(global = true, long, action)]
+    no_background_flush: bool,
+
     /// Force sync data to storage media during flush
     #[clap(global = true, long, action)]
     sync_data: bool,
+
+    /// Have the command's flushes write the local stores' index in place rather than replacing each
+    /// of its files through a temporary file. Faster where creating files is slow, but if the
+    /// process stops or a write fails while a file is being written, the store drops every entry
+    /// that file held, including those of revisions and branches not yet pushed
+    #[clap(global = true, long, action)]
+    fast_flush: bool,
 
     /// Cache fragment payloads fetched from remote in the local store
     #[clap(global = true, long, action)]
@@ -180,15 +199,12 @@ pub type EventCallbackFn = Box<dyn Fn(&LoreEvent) + Send + Sync>;
 
 pub trait EventCallbackExt {
     /// Wraps the callback with default handling for `LoreEvent::Log`.
-    /// `LoreEvent::Error` is swallowed — a failing completion routes its
-    /// message through `LoreEvent::Log(level=Error)`.
     fn with_defaults(self) -> Self;
 }
 
 impl EventCallbackExt for EventCallbackFn {
     fn with_defaults(self) -> Self {
         Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::Error(_) => {}
             LoreEvent::Log(data) => {
                 crate::logging::handle_log_event(data);
             }
@@ -283,18 +299,19 @@ pub enum LoreCommands {
 
     /// Clone a remote repository into the given path
     ///
-    /// A clone needs the remote, so `--offline` does not keep it from connecting: it prepares the
-    /// clone for working offline instead. With it, as with `--cache`, a clone that writes its files
-    /// caches every file metadata block of the cloned revision, which staging and committing write
-    /// to, so both work without the remote, and fails if it cannot. A bare clone writes no files
-    /// and reads them from the remote when a command needs them.
+    /// Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the
+    /// new instance for working offline instead. With it, as with `--cache`, cloning into an
+    /// instance that writes its files caches every file metadata block of the cloned revision, which
+    /// staging and committing write to, so both work without the remote, and fails if it cannot. A
+    /// bare or virtual instance writes no files and reads them from the remote when a command needs
+    /// them.
     Clone(repository::RepositoryCloneArgs),
 
     /// Stage changes for commit.
     ///
-    /// Directory path (including `.`): stages only files already marked
-    /// dirty under that directory. No filesystem walk is performed;
-    /// clean or unmarked files are skipped. Mark files first with
+    /// Without `--scan` or `--force`, a directory path (including `.`)
+    /// stages only files already marked dirty under that directory. No
+    /// filesystem walk is performed; clean or unmarked files are skipped. Mark files first with
     /// `lore dirty` (or `lore status --scan` to reconcile in bulk), or
     /// pass `--scan` here to discover and stage in one pass.
     ///
@@ -307,6 +324,12 @@ pub enum LoreCommands {
     /// one step. Use this when changes were made externally without
     /// going through `lore dirty`, or to recover after losing track of
     /// dirty state.
+    ///
+    /// `--force`: walks a directory path as `--scan` does and stages
+    /// everything in it but Lore's own entries, past the ignore file and
+    /// the view: unchanged files included, with the deletion of what the
+    /// working tree no longer holds, except what the view leaves out.
+    /// `lore --force stage .` stages the whole working tree.
     Stage(file::FileStageArgs),
     /// Mark files as dirty so they show up in `lore status` and get
     /// picked up by `lore stage` (no content is read or staged).
@@ -338,6 +361,9 @@ pub enum LoreCommands {
 
     /// Lock file
     Lock(lock::LockFileArgs),
+
+    /// Manage the scopes of the repository
+    Scope(scope::ScopeArgs),
 
     /// Manage the repository in a service process
     Service(service::ServiceArgs),
@@ -378,6 +404,7 @@ pub fn handle_lore_commands(cmd: &LoreCommands, globals: LoreGlobalArgs) -> u8 {
         LoreCommands::Login(args) => auth::handle_login_command(globals, args),
         LoreCommands::Logfile(sub_cmd) => logfile::handle_logfile_commands(&sub_cmd.command),
         LoreCommands::Lock(sub_cmd) => lock::handle_lock_file_commands(globals, &sub_cmd.command),
+        LoreCommands::Scope(sub_cmd) => scope::handle_scope_commands(&sub_cmd.command, globals),
         LoreCommands::Link(sub_cmd) => link::handle_link_commands(&sub_cmd.command, globals),
         LoreCommands::Service(sub_cmd) => {
             service::handle_service_commands(&sub_cmd.command, globals)
@@ -477,10 +504,13 @@ pub fn lore_globals_from_args(cli: &LoreCli) -> Result<LoreGlobalArgs, LoreCliEr
         force: cli.force.into(),
         dry_run: cli.dry_run.into(),
         offline: cli.offline.into(),
+        no_block: cli.no_block.into(),
         remote: cli.remote.into(),
         local: cli.local.into(),
         no_gc: cli.no_gc.into(),
+        no_background_flush: cli.no_background_flush.into(),
         sync_data: cli.sync_data.into(),
+        fast_flush: cli.fast_flush.into(),
         cache: cli.cache.into(),
         trust_remote: cli.trust_remote.into(),
 
