@@ -34,6 +34,7 @@ use crate::abi::AttrOut;
 use crate::abi::CreateOut;
 use crate::abi::EntryOut;
 use crate::abi::FsyncIn;
+use crate::abi::GetxattrOut;
 use crate::abi::InHeader;
 use crate::abi::Opcode;
 use crate::abi::OpenOut;
@@ -472,6 +473,31 @@ where
             result => reply_attr(fs, info, worker, reply_buf, result.map_err(Errno::from)),
         },
 
+        Request::Getxattr { body, name } => {
+            let cap = XATTR_SIZE_MAX.min(scratch.len());
+            match fs
+                .getxattr(info, header.nodeid, name, &mut scratch[..cap])
+                .await
+            {
+                Ok(n) if body.size == 0 => {
+                    let out = GetxattrOut {
+                        size: n as u32,
+                        padding: 0,
+                    };
+                    let iov = encode_struct(info.unique, &out, reply_buf);
+                    finish_reply(fs, info, worker, &iov, ReplyOutcome::None)
+                }
+                Ok(n) if n > body.size as usize => {
+                    reply_error(fs, info, worker, reply_buf, Errno::ERANGE)
+                }
+                Ok(n) => {
+                    let iov = encode_data(info.unique, reply_buf, &scratch[..n.min(cap)]);
+                    finish_reply(fs, info, worker, &iov, ReplyOutcome::None)
+                }
+                Err(errno) => reply_error(fs, info, worker, reply_buf, errno),
+            }
+        }
+
         Request::Readlink => {
             let cap = READLINK_MAX.min(scratch.len());
             match fs.readlink(info, header.nodeid, &mut scratch[..cap]).await {
@@ -693,6 +719,9 @@ where
         Request::Unknown(_) => reply_error(fs, info, worker, reply_buf, Errno::ENOSYS),
     }
 }
+
+/// Largest extended attribute value a `GETXATTR` reply carries, the kernel's `XATTR_SIZE_MAX`.
+const XATTR_SIZE_MAX: usize = 65536;
 
 /// Longest symlink target a `READLINK` reply carries: `PATH_MAX` less the NUL it counts.
 const READLINK_MAX: usize = libc::PATH_MAX as usize - 1;

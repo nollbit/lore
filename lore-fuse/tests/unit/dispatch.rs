@@ -12,6 +12,8 @@ use lore_fuse::abi::EntryOut;
 use lore_fuse::abi::FallocateIn;
 use lore_fuse::abi::FlushIn;
 use lore_fuse::abi::FsyncIn;
+use lore_fuse::abi::GetxattrIn;
+use lore_fuse::abi::GetxattrOut;
 use lore_fuse::abi::InHeader;
 use lore_fuse::abi::LinkIn;
 use lore_fuse::abi::MkdirIn;
@@ -49,6 +51,8 @@ use crate::test_stub::Call;
 use crate::test_stub::Fetched;
 use crate::test_stub::LINK_TARGET;
 use crate::test_stub::StubFilesystem;
+use crate::test_stub::XATTR_NAME;
+use crate::test_stub::XATTR_VALUE;
 
 fn header_and_body(opcode: u32, unique: u64, body: &[u8]) -> Vec<u8> {
     let header = InHeader {
@@ -456,6 +460,65 @@ async fn setattr_reply_carries_the_new_attributes() {
     assert_eq!(attr.attr_valid, 1);
     assert_eq!(attr.attr.size, 1000);
     assert_eq!(attr.attr.mode, 0o600);
+}
+
+fn getxattr_body(size: u32, name: &[u8]) -> Vec<u8> {
+    name_body(&GetxattrIn { size, padding: 0 }, &[name])
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn getxattr_with_size_zero_replies_with_the_value_size() {
+    let fs = StubFilesystem::new();
+
+    let reply = dispatch_one(&fs, Opcode::Getxattr, &getxattr_body(0, XATTR_NAME)).await;
+    let (header, rest) = split_reply(&reply);
+    assert_eq!(header.error, 0);
+    let (out, tail) = GetxattrOut::read_from_prefix(rest).expect("getxattr out");
+    assert!(tail.is_empty());
+    assert_eq!(out.size as usize, XATTR_VALUE.len());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn getxattr_replies_with_the_value_when_it_fits() {
+    let fs = StubFilesystem::new();
+
+    let reply = dispatch_one(&fs, Opcode::Getxattr, &getxattr_body(64, XATTR_NAME)).await;
+    let (header, rest) = split_reply(&reply);
+    assert_eq!(header.error, 0);
+    assert_eq!(rest, XATTR_VALUE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn getxattr_into_a_short_buffer_is_erange() {
+    let fs = StubFilesystem::new();
+
+    let reply = dispatch_one(&fs, Opcode::Getxattr, &getxattr_body(31, XATTR_NAME)).await;
+    let (header, rest) = split_reply(&reply);
+    assert_eq!(header.error, -Errno::ERANGE.0);
+    assert!(rest.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn getxattr_of_an_unknown_name_is_the_filesystems_errno() {
+    let fs = StubFilesystem::new();
+
+    let reply = dispatch_one(
+        &fs,
+        Opcode::Getxattr,
+        &getxattr_body(64, b"security.capability"),
+    )
+    .await;
+    let (header, _) = split_reply(&reply);
+    assert_eq!(header.error, -Errno::ENODATA.0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn getxattr_defaults_to_enosys() {
+    let fs = SyntheticFs::from_tree(Vec::new());
+
+    let reply = dispatch_one(&fs, Opcode::Getxattr, &getxattr_body(64, XATTR_NAME)).await;
+    let (header, _) = split_reply(&reply);
+    assert_eq!(header.error, -Errno::ENOSYS.0);
 }
 
 #[tokio::test(flavor = "current_thread")]

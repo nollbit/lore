@@ -228,6 +228,13 @@ first, lose the socket and leave dead endpoints.
     `ENOSYS` (`default_errno`, `src/filesystem.rs`): the kernel then copies a `copy_file_range(2)`
     with splice, so `cp` works, and answers `EOPNOTSUPP` to `setxattr(2)`, `removexattr(2)` and
     `O_TMPFILE` without asking again.
+  - GETXATTR goes to `Filesystem::getxattr`, which writes the value into a buffer of up to
+    `XATTR_SIZE_MAX` bytes. The dispatcher answers a zero-size probe with the value's size and
+    a buffer too small for the value with `ERANGE` (`src/dispatch.rs`). The default `ENOSYS`
+    makes the kernel stop asking for the whole connection; a provider that implements it must
+    answer every name it does not serve with `ENODATA`, since the kernel then asks on every
+    `getxattr(2)`, including its own `security.capability` checks on writes. LISTXATTR stays
+    `ENOSYS`.
   - CREATE replies with the entry and an open handle. With zero-message open, a WRITE on a
     descriptor CREATE opened carries that handle, and on any other descriptor handle 0
     (`tests/unit/mount_read_write.rs`).
@@ -1115,7 +1122,8 @@ READ leaves them nothing of the caller's (`fetch_all`, `fragment_cache.rs`).
 | Modifying opcode on a provider without `write/` | `EROFS` (`default_errno`, `src/filesystem.rs`; `FuseFilesystem::writable`, `fs/fuse/write.rs`); an `ro` mount stops these first. |
 | `InstanceOperation` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
 | A local file's descriptor that cannot be opened as the inode's own host file in 8 attempts | `EIO` (`descriptor`, `fs/fuse/write.rs`) |
-| xattr, copy_file_range, tmpfile, flush, fsyncdir, lseek, poll, bmap, statx, access, locks; fsync without `write/` | `ENOSYS`, which the kernel remembers per connection; it copies a `copy_file_range(2)` with splice and answers `EOPNOTSUPP` to xattr writes and `O_TMPFILE` |
+| GETXATTR of a name the provider does not serve | `ENODATA`, or `ENOSYS` from a provider without `getxattr` |
+| xattr writes and listing, copy_file_range, tmpfile, flush, fsyncdir, lseek, poll, bmap, statx, access, locks; fsync without `write/` | `ENOSYS`, which the kernel remembers per connection; it copies a `copy_file_range(2)` with splice and answers `EOPNOTSUPP` to xattr writes and `O_TMPFILE` |
 | `READLINK` of anything but a local symlink / `IOCTL` | `EINVAL` / `ENOTTY` |
 | `LINK` on a writable provider / renaming a tracked directory | `EPERM` / `EXDEV` |
 | A write at or below a link | `EROFS` (`dir_to_change`, `src/fs/fuse/filesystem.rs`; `setattr_node`, `remove_node`, `rename_node`, `fs/fuse/write.rs`); the kernel answers most with `EACCES` first, as a link's directory has no write bit |

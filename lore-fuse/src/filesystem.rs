@@ -201,6 +201,19 @@ pub trait Filesystem: Send + Sync + 'static {
         ready(Err(default_errno(Opcode::Setattr)))
     }
 
+    /// Writes the value of the extended attribute `name` into `out` and returns its length.
+    /// `out` holds at most `XATTR_SIZE_MAX` bytes. An attribute the file does not have is
+    /// `ENODATA`; the default `ENOSYS` makes the kernel stop asking for the whole mount.
+    fn getxattr(
+        &self,
+        _req: &RequestInfo,
+        _ino: u64,
+        _name: &[u8],
+        _out: &mut [u8],
+    ) -> impl Future<Output = Result<usize, Errno>> + Send {
+        ready(Err(default_errno(Opcode::Getxattr)))
+    }
+
     /// Writes a symlink's target into `out`, without a NUL, and returns its length. `out` holds
     /// at most `PATH_MAX - 1` bytes.
     fn readlink(

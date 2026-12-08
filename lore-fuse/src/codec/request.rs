@@ -16,6 +16,7 @@ use crate::abi::ForgetIn;
 use crate::abi::ForgetOne;
 use crate::abi::FsyncIn;
 use crate::abi::GetattrIn;
+use crate::abi::GetxattrIn;
 use crate::abi::InHeader;
 use crate::abi::InitIn;
 use crate::abi::InterruptIn;
@@ -115,6 +116,10 @@ pub enum Request<'a> {
     Flush(&'a FlushIn),
     Fsync(&'a FsyncIn),
     Fsyncdir(&'a FsyncIn),
+    Getxattr {
+        body: &'a GetxattrIn,
+        name: &'a [u8],
+    },
     Fallocate(&'a FallocateIn),
     Unsupported(Opcode),
     Unknown(u32),
@@ -223,6 +228,13 @@ pub fn decode(buffer: &[u8]) -> Result<Decoded<'_>, DecodeError> {
         Ok(Opcode::Flush) => Request::Flush(body_ref(rest)?),
         Ok(Opcode::Fsync) => Request::Fsync(body_ref(rest)?),
         Ok(Opcode::Fsyncdir) => Request::Fsyncdir(body_ref(rest)?),
+        Ok(Opcode::Getxattr) => {
+            let (body, tail) = body_and_tail(rest)?;
+            Request::Getxattr {
+                body,
+                name: parse_name(tail)?,
+            }
+        }
         Ok(Opcode::Fallocate) => Request::Fallocate(body_ref(rest)?),
         Ok(other) => Request::Unsupported(other),
         Err(raw) => Request::Unknown(raw),

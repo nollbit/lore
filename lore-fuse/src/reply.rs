@@ -46,6 +46,7 @@ impl Errno {
     pub const ENOSPC: Errno = Errno(libc::ENOSPC);
     pub const EFBIG: Errno = Errno(libc::EFBIG);
     pub const ENODATA: Errno = Errno(libc::ENODATA);
+    pub const ERANGE: Errno = Errno(libc::ERANGE);
     pub const ELOOP: Errno = Errno(libc::ELOOP);
     pub const EBADF: Errno = Errno(libc::EBADF);
 }

@@ -89,6 +89,23 @@ pub struct WriteOut {
     pub padding: u32,
 }
 
+/// Body of a `GETXATTR` request, followed by the NUL-terminated attribute name, and of a
+/// `LISTXATTR` request. `size` is the caller's buffer size; 0 asks for the value's size only.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy, Debug, Default)]
+pub struct GetxattrIn {
+    pub size: u32,
+    pub padding: u32,
+}
+
+/// Reply to a `GETXATTR` or `LISTXATTR` request whose `size` was 0.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy, Debug, Default)]
+pub struct GetxattrOut {
+    pub size: u32,
+    pub padding: u32,
+}
+
 /// Body of a `FLUSH` request.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy, Debug, Default)]

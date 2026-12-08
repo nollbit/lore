@@ -36,6 +36,8 @@ pub use file::CreateOut;
 pub use file::FallocateIn;
 pub use file::FlushIn;
 pub use file::FsyncIn;
+pub use file::GetxattrIn;
+pub use file::GetxattrOut;
 pub use file::OpenIn;
 pub use file::OpenOut;
 pub use file::ReadIn;
