@@ -333,3 +333,59 @@ async fn a_backfill_keeps_records_commits_made() {
     )
     .await;
 }
+
+/// An empty file and a file of several fragments committed without records are both recorded, the
+/// empty one with the SHA-256 of no bytes, and found in place by the backfill after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backfill_records_empty_files_and_files_of_several_fragments() {
+    run(
+        "a_backfill_records_empty_files_and_files_of_several_fragments",
+        &TREE,
+        |instance| async move {
+            let large: Vec<u8> = (0..lore_base::types::FRAGMENT_SIZE_THRESHOLD * 4 + 9)
+                .map(|index| (index * 17 % 253) as u8)
+                .collect();
+            crate::helper::test_file_write(&instance.path.join("Large.bin"), &large);
+            write(&instance, "Empty.txt", "");
+            stage(&instance, &instance.path).await;
+            commit(&instance, "Added")
+                .await
+                .expect("The commit succeeds");
+            for path in ["Empty.txt", "Large.bin"] {
+                metadata::clear::clear_file(
+                    instance.repository.clone(),
+                    &instance.write_token,
+                    instance
+                        .path
+                        .join(path)
+                        .to_str()
+                        .expect("A UTF-8 path")
+                        .to_string(),
+                )
+                .await
+                .expect("Failed to clear the file metadata");
+            }
+            let before = commit(&instance, "Without records")
+                .await
+                .expect("The commit succeeds");
+            assert_eq!(recorded(&instance, before, "Empty.txt").await, None);
+            assert_eq!(recorded(&instance, before, "Large.bin").await, None);
+
+            assert_eq!(backfill(&instance, &[]).await, counts(2, 2, 0));
+            let after = commit(&instance, "Backfill")
+                .await
+                .expect("The commit succeeds");
+            assert_eq!(
+                recorded(&instance, after, "Empty.txt").await,
+                Some(immutable::sha256(b""))
+            );
+            assert_eq!(
+                recorded(&instance, after, "Large.bin").await,
+                Some(immutable::sha256(&large))
+            );
+            assert_eq!(backfill(&instance, &[]).await, counts(0, 4, 0));
+        },
+    )
+    .await;
+}
+

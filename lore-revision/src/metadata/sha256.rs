@@ -59,7 +59,8 @@ pub struct LoreMetadataSha256EventData {
     /// Files whose file metadata already records the SHA-256 of their content.
     pub present: u64,
     /// Files left without a record: those changed locally, which a commit records, and those
-    /// without stored content. Links count here too, and are not entered.
+    /// without stored content, which an empty file is not. Links count here too, and are not
+    /// entered.
     pub skipped: u64,
 }
 
@@ -180,9 +181,11 @@ pub(crate) async fn carried(
 /// Every file of the tree where `paths` is empty.
 ///
 /// The digest is computed from the content the store holds under the file's address, fetched from
-/// the remote where the local store lacks it. Files changed locally, files without stored content
-/// and links are left as they are. The change is staged for the next commit; in a dry run nothing
-/// is read or written. Sends [`event::LoreEvent::MetadataSha256`] with the counts it returns.
+/// the remote where the local store lacks it; an empty file's is not read. Files changed locally,
+/// files without stored content and links are left as they are. The change is staged for the next
+/// commit; in a dry run nothing is read or written. A failure walking the tree stops the walk,
+/// and the files already dispatched finish before it is returned. Sends
+/// [`event::LoreEvent::MetadataSha256`] with the counts it returns.
 pub async fn backfill(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -205,12 +208,20 @@ pub async fn backfill(
 
     let counts = Arc::new(BackfillCounts::default());
     let mut tasks = JoinSet::new();
+    let mut walked = Ok(());
     let mut dispatched = Ok(());
     while let Some(node_id) = pending.pop() {
-        let node = state
+        let node = match state
             .node(repository.clone(), node_id)
             .await
-            .forward_any::<SetError>("reading a node")?;
+            .forward_any::<SetError>("reading a node")
+        {
+            Ok(node) => node,
+            Err(err) => {
+                walked = Err(err);
+                break;
+            }
+        };
         if node.is_discarded() {
             continue;
         }
@@ -219,12 +230,15 @@ pub async fn backfill(
             continue;
         }
         if node.is_directory() {
-            push_children(&repository, &state, node_id, &node, &mut pending).await?;
+            walked = push_children(&repository, &state, node_id, &node, &mut pending).await;
+            if walked.is_err() {
+                break;
+            }
             continue;
         }
         if node.has_any_change_flags()
             || node.ext_flags().contains(NodeExtFlags::LocalContent)
-            || node.address.is_zero()
+            || (node.address.is_zero() && node.size != 0)
         {
             counts.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -242,7 +256,8 @@ pub async fn backfill(
             break;
         }
     }
-    dispatched.and(lore_drain_tasks!(tasks, SetError::internal("task failed")))?;
+    let drained = lore_drain_tasks!(tasks, SetError::internal("task failed"));
+    walked.and(dispatched).and(drained)?;
 
     if !dry_run {
         store_staged(&repository, token, &state, current_revision).await?;
