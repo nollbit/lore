@@ -30,7 +30,6 @@ use super::set::set_node_entries;
 use super::set::store_staged;
 use crate::event;
 use crate::immutable;
-use crate::lore::Address;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::node;
@@ -105,30 +104,6 @@ pub(crate) async fn record(
     )
     .await
     .map(drop)
-}
-
-/// Records the SHA-256 of the `size` bytes `repository`'s store holds under `address` in the file
-/// metadata of node `node` of `state`, as [`record`] does. The content is read back from the store,
-/// so the digest describes exactly what `address` names; nothing is read where the node records
-/// the digest for `address` already.
-pub(crate) async fn record_stored(
-    repository: &Arc<RepositoryContext>,
-    state: &State,
-    node: NodeID,
-    address: Address,
-    size: u64,
-    tracker: Option<Arc<WriteTracker>>,
-) -> Result<(), SetError> {
-    if recorded_on_node(repository, state, node, address.hash)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let digest = immutable::sha256_of_stored(repository, address, size)
-        .await
-        .forward::<SetError>("hashing stored content")?;
-    record(repository, state, node, address.hash, digest, tracker).await
 }
 
 /// The SHA-256 the file metadata of node `node` of `state` records for content whose address has

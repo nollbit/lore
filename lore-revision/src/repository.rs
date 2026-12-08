@@ -1703,6 +1703,15 @@ impl RepositoryContext {
         }
     }
 
+    /// This context reading and writing content through `immutable_store`.
+    #[lore_macro::test_pub]
+    pub(crate) fn with_immutable_store(&self, immutable_store: Arc<dyn ImmutableStore>) -> Self {
+        RepositoryContext {
+            immutable_store,
+            ..self.inherited()
+        }
+    }
+
     pub fn disable_cache(&self) -> bool {
         self.settings.disable_cache.load(Ordering::Relaxed)
     }

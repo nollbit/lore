@@ -700,6 +700,40 @@ pub fn write_from_file_with_tracker(
     })
 }
 
+/// [`write_from_file_with_tracker`] answering also the SHA-256 of the content it stores, digested
+/// from the reads that store it rather than read back from the store.
+pub async fn write_from_file_sha256(
+    repository: Arc<RepositoryContext>,
+    source: &lore_storage::ContentSource<'_>,
+    context: Context,
+    flags: WriteOptions,
+    tracker: Option<Arc<lore_storage::write_tracker::WriteTracker>>,
+) -> Result<(Address, u64, Hash), ImmutableError> {
+    let session = if flags.remote_write {
+        resolve_session(&repository)
+    } else {
+        None
+    };
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let written = lore_storage::write_from_file_observed(
+        repository.immutable_store(),
+        repository.id,
+        source,
+        context,
+        flags,
+        session,
+        write_context(tracker),
+        Some(&mut |bytes: &[u8]| digest.update(bytes)),
+    )
+    .await
+    .forward::<ImmutableError>("writing immutable content from file")?;
+    Ok((
+        written.address,
+        written.size_content,
+        sha256_hash(digest.finish()),
+    ))
+}
+
 /// The hash of the address the content of `source` would be stored under.
 ///
 /// Whether a file still holds content already stored is [`file_matches`], which measures against

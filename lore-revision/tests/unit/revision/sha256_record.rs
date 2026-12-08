@@ -5,6 +5,7 @@
 //! that content and the hash of the content address it was computed from.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use lore_base::types::Hash;
 use lore_revision::metadata;
@@ -270,6 +271,56 @@ async fn a_merge_taking_content_from_the_other_side_records_its_sha256() {
                 sha256("0d6e4079e36703ebd37c00722f5891d28b0e2811dc114b129215123adcce3605"),
             )
             .await;
+        },
+    )
+    .await;
+}
+
+/// A commit records the SHA-256 of content it writes without reading that content back: with
+/// every get of the content's address refused by the store, a file of one fragment and a file of
+/// several both commit and record the SHA-256 of what was written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_records_the_sha256_without_reading_the_content_back() {
+    run(
+        "a_commit_records_the_sha256_without_reading_the_content_back",
+        &TREE,
+        |mut instance| async move {
+            let small = b"written once".to_vec();
+            let large: Vec<u8> = (0..lore_base::types::FRAGMENT_SIZE_THRESHOLD * 3 + 7)
+                .map(|index| (index * 31 % 251) as u8)
+                .collect();
+            let store = crate::state::HoldingStore::over(instance.repository.immutable_store());
+            instance.repository = Arc::new(instance.repository.with_immutable_store(store.clone()));
+            let mut refused = Vec::new();
+            for (path, content) in [("Small.txt", &small), ("Large.bin", &large)] {
+                let file = instance.path.join(path);
+                crate::helper::test_file_write(&file, content);
+                let address = lore_revision::immutable::hash_file(
+                    instance.repository.clone(),
+                    &lore_storage::ContentSource::file(&file),
+                )
+                .await
+                .expect("Failed to hash the file");
+                store.refuse(address);
+                refused.push(address);
+            }
+            stage(&instance, &instance.path).await;
+            let revision = commit(&instance, "Written")
+                .await
+                .expect("The commit succeeds without reading the content back");
+
+            for ((path, content), address) in [("Small.txt", &small), ("Large.bin", &large)]
+                .into_iter()
+                .zip(refused)
+            {
+                let (node, _) = file_metadata(&instance, revision, path).await;
+                assert_eq!(node.address.hash, address, "{path} is stored where refused");
+                let mut digest = Hash::default();
+                digest
+                    .data_mut()
+                    .copy_from_slice(ring::digest::digest(&ring::digest::SHA256, content).as_ref());
+                assert_recorded(&instance, revision, path, digest).await;
+            }
         },
     )
     .await;

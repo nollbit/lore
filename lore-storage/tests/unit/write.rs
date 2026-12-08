@@ -1726,6 +1726,7 @@ async fn store_current_chunking(
         None,
         WriteContext::none(),
         None,
+        None,
     )
     .await
     .expect("store the file")
