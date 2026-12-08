@@ -6,6 +6,7 @@ use lore_base::lore_drain_tasks;
 use lore_base::lore_limit_drain_tasks;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
+use lore_storage::write_tracker::WriteTracker;
 use tokio::task::JoinSet;
 use zerocopy::IntoBytes;
 
@@ -36,6 +37,7 @@ use crate::metadata::store_binary_payload;
 use crate::node;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::state;
@@ -176,6 +178,37 @@ async fn set_file_task(
         .await
         .forward_any::<SetError>("finding the path's node")?;
 
+    let entries: Vec<_> = (0..keys.len())
+        .map(|index| {
+            (
+                keys[index].as_slice(),
+                values[index].as_slice(),
+                formats[index],
+            )
+        })
+        .collect();
+    let metadata = set_node_entries(&repository, &state, node, &entries, None).await?;
+
+    if events {
+        event::metadata::send(&metadata);
+    }
+
+    Ok(())
+}
+
+/// Sets each of `entries`, a key, its value and its type, in the file metadata of node `node` of
+/// `state`, keeping the other entries it holds, and returns the metadata the node holds after. The
+/// metadata blob is written through `tracker` where one is given.
+///
+/// Safe to run concurrently for nodes sharing a file metadata block: a node whose metadata changed
+/// while the new blob was written is read and set again.
+pub(crate) async fn set_node_entries(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node: NodeID,
+    entries: &[(&[u8], &[u8], MetadataType)],
+    tracker: Option<Arc<WriteTracker>>,
+) -> Result<Metadata, SetError> {
     let metadata_node = node::node_to_file_metadata(node);
     let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
     let metadata_node_index = NodeFileMetadata::index(metadata_node);
@@ -185,16 +218,10 @@ async fn set_file_task(
         .await
         .forward_any::<SetError>("Failed to deserialize metadata block")?;
 
-    let mut metadata;
     loop {
-        let metadata_hash = {
-            let block_reader = metadata_block.read();
-            let node = block_reader.node(metadata_node_index);
+        let metadata_hash = metadata_block.read().node(metadata_node_index).metadata;
 
-            node.metadata
-        };
-
-        metadata = if metadata_hash.is_zero() {
+        let mut metadata = if metadata_hash.is_zero() {
             Metadata::new()
         } else {
             Metadata::deserialize(repository.clone(), metadata_hash)
@@ -202,14 +229,14 @@ async fn set_file_task(
                 .forward::<SetError>("Failed to deserialize metadata")?
         };
 
-        for index in 0..keys.len() {
+        for (key, value, format) in entries {
             metadata
-                .set(&keys[index], &values[index], formats[index])
+                .set(key, value, *format)
                 .forward::<SetError>("Failed to set metadata")?;
         }
 
         let metadata_hash_updated = metadata
-            .serialize(repository.clone())
+            .serialize_with_tracker(repository.clone(), tracker.clone())
             .await
             .forward::<SetError>("Failed to write metadata")?;
 
@@ -236,14 +263,8 @@ async fn set_file_task(
             state.block_file_metadata_modified(metadata_block, metadata_block_index);
         }
 
-        break;
+        return Ok(metadata);
     }
-
-    if events {
-        event::metadata::send(&metadata);
-    }
-
-    Ok(())
 }
 
 /// The address each binary value's payload was stored at, `None` where the value stands for

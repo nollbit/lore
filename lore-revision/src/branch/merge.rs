@@ -8826,7 +8826,9 @@ pub struct MergeIntoOptions {
 
 /// Copies the file metadata of `source_node` in `state_source`, or of the node `state_source`
 /// holds at `path` where `source_node` is `None`, onto `path` in `state_staged`, where both states
-/// hold it. Answers the block of `state_source` it read the metadata from.
+/// hold it, carrying onto the copy the SHA-256 record the staged node held for its content where
+/// the copy holds none for it ([`metadata::sha256::carried`]). Answers the block of `state_source`
+/// it read the metadata from.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -8872,7 +8874,8 @@ pub(crate) fn merge_metadata_task(
             .await
             && found.is_valid()
         {
-            let metadata_node = node::node_to_file_metadata(found.identity().node);
+            let staged_node = found.identity().node;
+            let metadata_node = node::node_to_file_metadata(staged_node);
             let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
             let metadata_node_index = NodeFileMetadata::index(metadata_node);
 
@@ -8880,6 +8883,21 @@ pub(crate) fn merge_metadata_task(
                 .block_file_metadata(repository.clone(), metadata_block_index)
                 .await
                 .forward::<MergeError>("deserializing staged metadata block")?;
+
+            let previous = metadata_block.read().node(metadata_node_index).metadata;
+            let metadata_hash = if previous == metadata_hash {
+                metadata_hash
+            } else {
+                let address_hash = state_staged
+                    .node(repository.clone(), staged_node)
+                    .await
+                    .forward::<MergeError>("reading the staged node")?
+                    .address
+                    .hash;
+                metadata::sha256::carried(&repository, metadata_hash, previous, address_hash)
+                    .await
+                    .forward_any::<MergeError>("carrying the SHA-256 of the staged content")?
+            };
 
             let dirtied = {
                 let mut block_writer = metadata_block.write();
@@ -9457,6 +9475,7 @@ async fn stage_merged_text(
         true,
     );
     node.size = text.len() as u64;
+    let digest = immutable::sha256(text.as_bytes());
     // Pushed with the linked merge, so another link refusing its merge leaves the remote as it was.
     node.address = immutable::write(
         repository.clone(),
@@ -9466,7 +9485,7 @@ async fn stage_merged_text(
     )
     .await
     .forward::<MergeError>("storing a merged file")?;
-    stage::stage_single_node(
+    let staged = stage::stage_single_node(
         repository.clone(),
         state.clone(),
         conflict.target.path().clone(),
@@ -9477,6 +9496,16 @@ async fn stage_merged_text(
     )
     .await
     .forward::<MergeError>("staging a merged file")?;
+    metadata::sha256::record(
+        repository,
+        state,
+        staged.node,
+        node.address.hash,
+        digest,
+        None,
+    )
+    .await
+    .forward_any::<MergeError>("recording the SHA-256 of a merged file")?;
     Ok(true)
 }
 

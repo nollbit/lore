@@ -7,6 +7,7 @@ pub mod get;
 pub mod list;
 pub mod repository;
 pub mod set;
+pub mod sha256;
 
 use std::path::Path;
 use std::str::FromStr;
@@ -125,6 +126,12 @@ pub const REVERTED_FROM: &str = "reverted-from";
 pub const CHANGE_REQUEST: &str = "change-request";
 /// Indicates the revision was created by a fast-forward merge ([`MetadataType::Numeric`])
 pub const FAST_FORWARD_MERGE: &str = "fast-forward-merge";
+
+/// SHA-256 of a file's content ([`MetadataType::Hash`]), set on the file's node. Describes the
+/// content only while [`SHA256_OF`] equals the hash of the node's content address.
+pub const SHA256: &str = "lore.sha256";
+/// Hash of the content address [`SHA256`] was computed from ([`MetadataType::Hash`]).
+pub const SHA256_OF: &str = "lore.sha256-of";
 
 /// Keys describing the operation that creates a revision rather than the work
 /// it records, written by that operation.

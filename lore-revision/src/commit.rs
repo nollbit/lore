@@ -6426,8 +6426,9 @@ pub(crate) fn merged_past_the_view(
             .excludes_tree(path, false, FilterMode::View)
 }
 
-/// Commits one file node, recording the modified time it read the file at and telling the
-/// operation what it stored ([`InstanceOperation::stored`]). A file whose
+/// Commits one file node, recording the modified time it read the file at, telling the operation
+/// what it stored ([`InstanceOperation::stored`]) and recording the SHA-256 of content it writes in
+/// the node's file metadata ([`metadata::sha256::record_stored`]). A file whose
 /// content is taken from the staged node ([`takes_staged_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under another
@@ -6527,7 +6528,7 @@ fn commit_file(
                         &source,
                         node.address.context,
                         immutable::write_options_from_repository(repository.clone()),
-                        Some(tracker),
+                        Some(tracker.clone()),
                     )
                     .await
                     .forward_with::<CommitError, _>(|| {
@@ -6537,6 +6538,20 @@ fn commit_file(
                         )
                     })?;
                     stats.file_read(written.1);
+                    if !execution_context().globals().dry_run() {
+                        Box::pin(metadata::sha256::record_stored(
+                            &repository,
+                            &state,
+                            node_id,
+                            written.0,
+                            written.1,
+                            Some(tracker),
+                        ))
+                        .await
+                        .forward_any_with::<CommitError, _>(|| {
+                            format!("recording the SHA-256 of {relative_path}")
+                        })?;
+                    }
                     written
                 };
             let mode = info.mode(node.mode);

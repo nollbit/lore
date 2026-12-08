@@ -749,6 +749,58 @@ pub async fn read_source(
     }
 }
 
+/// The SHA-256 of `content`.
+pub fn sha256(content: &[u8]) -> Hash {
+    sha256_hash(ring::digest::digest(&ring::digest::SHA256, content))
+}
+
+/// The SHA-256 of the `size` bytes `repository`'s store holds under `address`, read a window at a
+/// time, and fetched from the remote where the local store holds them no longer.
+pub async fn sha256_of_stored(
+    repository: &Arc<RepositoryContext>,
+    address: Address,
+    size: u64,
+) -> Result<Hash, ImmutableError> {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    if size != 0 {
+        let source = ContentSource::stored(
+            repository.immutable_store(),
+            repository.id,
+            address,
+            size,
+            read_options_from_repository(repository),
+            resolve_session(repository),
+        );
+        let (handle, _) = source.open_once().await.map_err(|err| {
+            ImmutableError::internal_with_context(err, &format!("opening {address} to hash"))
+        })?;
+        let window = size.min(lore_storage::FRAGMENT_SIZE_THRESHOLD as u64) as usize;
+        let mut buffer = bytes::BytesMut::zeroed(window);
+        let mut offset = 0;
+        while offset < size {
+            let want = (size - offset).min(window as u64) as usize;
+            buffer = handle
+                .read_window(lore_storage::WindowRead::new(buffer, 0, want), offset)
+                .await
+                .map_err(|err| {
+                    ImmutableError::internal_with_context(
+                        err,
+                        &format!("reading {address} to hash"),
+                    )
+                })?;
+            digest.update(&buffer[..want]);
+            offset += want as u64;
+        }
+    }
+    Ok(sha256_hash(digest.finish()))
+}
+
+fn sha256_hash(digest: ring::digest::Digest) -> Hash {
+    let mut hash = Hash::default();
+    hash.data_mut().copy_from_slice(digest.as_ref());
+    hash
+}
+
 /// The address and size of content a virtual filesystem serves from the immutable store, and
 /// `None` for any other source.
 pub fn virtual_immutable(source: &lore_storage::ContentSource<'_>) -> Option<(Address, u64)> {
