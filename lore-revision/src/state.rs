@@ -29,6 +29,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -175,6 +176,7 @@ use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
 use crate::nametable::NameTable;
+use crate::node::BLOCK_NODE_FILE_METADATA_COUNT;
 use crate::node::INVALID_BLOCK;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
@@ -3801,6 +3803,101 @@ impl State {
         Box::pin(self.block_file_metadata_load(repository, block_index)).await
     }
 
+    /// Whether each node of this State holds the same file metadata blob as the node at its index
+    /// in `other`, as each State was last stored. Blocks whose stored addresses agree are not
+    /// read, and a block one State has not stored holds no metadata.
+    pub(crate) async fn file_metadata_blobs_match(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+    ) -> Result<bool, StateError> {
+        let mut matched = true;
+        self.visit_file_metadata_differences(repository, other, |_| {
+            matched = false;
+            ControlFlow::Break(())
+        })
+        .await?;
+        Ok(matched)
+    }
+
+    /// Each node of this State whose file metadata blob differs from the one the node at its index
+    /// in `other` holds, compared as [`Self::file_metadata_blobs_match`] compares them.
+    pub(crate) async fn file_metadata_blobs_differing(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+    ) -> Result<Vec<NodeID>, StateError> {
+        let mut differing = Vec::new();
+        self.visit_file_metadata_differences(repository, other, |node| {
+            differing.push(node);
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok(differing)
+    }
+
+    /// Hands `visit` each node index at which this State and `other` hold different file metadata
+    /// blobs, in index order, until it breaks.
+    async fn visit_file_metadata_differences(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+        mut visit: impl FnMut(NodeID) -> ControlFlow<()> + Send,
+    ) -> Result<(), StateError> {
+        let mine = self.tree(repository.clone()).await?;
+        let theirs = other.tree(repository.clone()).await?;
+        if mine.hash_file_metadata == theirs.hash_file_metadata {
+            return Ok(());
+        }
+        let mine_addresses = self
+            .file_metadata_addresses(
+                repository,
+                mine.hash_file_metadata,
+                mine.block_count as usize,
+            )
+            .await?;
+        let theirs_addresses = other
+            .file_metadata_addresses(
+                repository,
+                theirs.hash_file_metadata,
+                theirs.block_count as usize,
+            )
+            .await?;
+        let mine_hashes = mine_addresses.as_type_slice::<Hash>();
+        let theirs_hashes = theirs_addresses.as_type_slice::<Hash>();
+        for block_index in 0..mine.block_count.max(theirs.block_count) as usize {
+            let stored = |hashes: &[Hash]| hashes.get(block_index).copied().unwrap_or_default();
+            if stored(mine_hashes) == stored(theirs_hashes) {
+                continue;
+            }
+            let load = async |state: &State, tree: &Tree| {
+                if block_index < tree.block_count as usize {
+                    state
+                        .block_file_metadata(repository.clone(), block_index)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            };
+            let mine_block = load(self, &mine).await?;
+            let theirs_block = load(other, &theirs).await?;
+            let blob = |block: &Option<Arc<NodeFileMetadataBlock>>, node_index: usize| {
+                block.as_ref().map_or_else(Hash::default, |block| {
+                    block.read().node(node_index).metadata
+                })
+            };
+            for node_index in 0..BLOCK_NODE_FILE_METADATA_COUNT {
+                if blob(&mine_block, node_index) != blob(&theirs_block, node_index)
+                    && visit(NodeBlock::node_id(block_index, node_index)).is_break()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
     #[lore_macro::test_pub]
     async fn block_file_metadata_load(
@@ -6860,6 +6957,56 @@ impl State {
         */
 
         Ok(())
+    }
+
+    /// Caches this state's file metadata blocks and those of the states its links pin
+    /// ([`Self::cache_fragments`], [`Self::cache_linked_file_metadata`]), for a state a command
+    /// materializes into a working tree, so staging and committing in it work without the remote.
+    /// Best effort, and nothing in a dry run.
+    pub(crate) async fn cache_for_offline_work(&self, repository: Arc<RepositoryContext>) {
+        if execution_context().globals().dry_run() {
+            return;
+        }
+        if let Err(err) = self.cache_fragments(repository.clone(), true).await {
+            lore_debug!("Not caching file metadata blocks: {err}");
+        }
+        self.cache_linked_file_metadata(repository).await;
+    }
+
+    /// Caches, as [`Self::cache_fragments`] does with `file_metadata`, the state each link of this
+    /// state pins, and the states their links pin in turn, so staging and committing below a link
+    /// work without the remote. Best effort: a state that cannot be read or cached is skipped.
+    pub(crate) async fn cache_linked_file_metadata(&self, repository: Arc<RepositoryContext>) {
+        let mut seen = HashSet::new();
+        let mut pending = match self.link_list(repository.clone()).await {
+            Ok(links) => vec![(repository, links)],
+            Err(err) => {
+                lore_debug!("Not caching linked file metadata, the link list is unreadable: {err}");
+                return;
+            }
+        };
+        while let Some((parent, links)) = pending.pop() {
+            for link in links {
+                if link.signature.is_zero() || !seen.insert((link.repository, link.signature)) {
+                    continue;
+                }
+                let context = parent.to_link_context(link.repository).await;
+                let cached = async {
+                    let state = State::deserialize(context.clone(), link.signature).await?;
+                    state.cache_fragments(context.clone(), true).await?;
+                    state.link_list(context.clone()).await
+                }
+                .await;
+                match cached {
+                    Ok(nested) => pending.push((context, nested)),
+                    Err(err) => lore_debug!(
+                        "Not caching the file metadata of {} at {}: {err}",
+                        link.repository,
+                        link.signature
+                    ),
+                }
+            }
+        }
     }
 
     pub async fn revision_metadata(

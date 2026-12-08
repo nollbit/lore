@@ -664,6 +664,7 @@ mod needs_fuse {
             vfs: Some(VfsConfig {
                 vfs_type: VfsType::Fuse,
                 base_time: Some(BASE_TIME),
+                sha256_xattr: None,
             }),
             ..Default::default()
         };
@@ -2766,6 +2767,7 @@ mod needs_fuse {
             vfs: Some(VfsConfig {
                 vfs_type: VfsType::Fuse,
                 base_time: Some(BASE_TIME),
+                sha256_xattr: None,
             }),
             ..Default::default()
         };

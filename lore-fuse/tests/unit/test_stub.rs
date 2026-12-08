@@ -39,6 +39,9 @@ use tokio::sync::Notify;
 pub const CREATED_INO: u64 = 100;
 /// Handle the stub's `create` returns.
 pub const CREATED_FH: u64 = 77;
+/// The only extended attribute the stub's `getxattr` knows, and its value.
+pub const XATTR_NAME: &[u8] = b"user.sha256";
+pub const XATTR_VALUE: &[u8] = &[0xab; 32];
 /// Target the stub's `readlink` returns.
 pub const LINK_TARGET: &[u8] = b"stub-target";
 
@@ -488,6 +491,20 @@ impl Filesystem for StubFilesystem {
             },
             timeout: Duration::from_secs(1),
         })
+    }
+
+    async fn getxattr(
+        &self,
+        _req: &RequestInfo,
+        _ino: u64,
+        name: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        if name != XATTR_NAME {
+            return Err(Errno::ENODATA);
+        }
+        out[..XATTR_VALUE.len()].copy_from_slice(XATTR_VALUE);
+        Ok(XATTR_VALUE.len())
     }
 
     async fn readlink(&self, _req: &RequestInfo, ino: u64, out: &mut [u8]) -> Result<usize, Errno> {

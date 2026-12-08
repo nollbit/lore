@@ -1367,3 +1367,61 @@ async fn a_read_into_memory_refuses_a_list_named_beside_a_hole() {
     .await
     .expect_err("a list beside a hole is refused in a read into memory");
 }
+
+/// What `write_from_file_observed` hands its observer for the file at `path` stored under
+/// `options`, and the address it stores it at.
+async fn observed(
+    store: &Arc<dyn ImmutableStore>,
+    path: &Path,
+    options: WriteOptions,
+) -> (Vec<u8>, Address) {
+    let mut seen = Vec::new();
+    let written = lore_storage::write_from_file_observed(
+        store.clone(),
+        partition(),
+        &ContentSource::file(path),
+        Context::from([0x5C; 16]),
+        options,
+        None,
+        WriteContext::none(),
+        Some(&mut |bytes: &[u8]| seen.extend_from_slice(bytes)),
+    )
+    .await
+    .expect("put the file");
+    (seen, written.address)
+}
+
+/// An observed write hands its observer the file's content, each byte once and in order, holes
+/// as zeros, whether the file is one fragment, several or skips its holes, and stores it at the
+/// address an unobserved write does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observed_write_sees_the_content_it_stores() {
+    let dir = TempDir::new("lore-storage-observed-");
+    let (_store_dir, store) = make_store().await;
+
+    let empty = dir.path().join("empty");
+    std::fs::write(&empty, b"").expect("write the file");
+    assert_eq!(
+        observed(&store, &empty, WriteOptions::default()).await.0,
+        Vec::<u8>::new()
+    );
+
+    for size in [17, FRAGMENT_SIZE_THRESHOLD, 3 * MIB + 17] {
+        let path = dir.path().join(format!("full-{size}"));
+        let content = random_buffer(size);
+        std::fs::write(&path, &content).expect("write the file");
+        let (seen, address) = observed(&store, &path, WriteOptions::default()).await;
+        assert!(seen == content, "{size} bytes observed as stored");
+        assert_eq!(address, put(&store, &path, WriteOptions::default()).await);
+    }
+
+    if !holes_reported().await {
+        return;
+    }
+    let sparse = dir.path().join("sparse");
+    let content = sparse_file(&sparse, 8 * MIB, &[(MIB + 4096, MIB), (6 * MIB, 4096)]).await;
+    let options = holes_options(FRAGMENT_SIZE_THRESHOLD);
+    let (seen, address) = observed(&store, &sparse, options).await;
+    assert!(seen == content, "a sparse file observed with its holes");
+    assert_eq!(address, put(&store, &sparse, options).await);
+}

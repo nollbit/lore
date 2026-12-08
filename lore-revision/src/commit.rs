@@ -2187,6 +2187,10 @@ async fn commit_staged_revision(
             && !link::link_registries_differ(repository.clone(), &state_current, &state_staged)
                 .await
                 .forward::<CommitError>("Failed to compare the link registries")?
+            && state_staged
+                .file_metadata_blobs_match(&repository, &state_current)
+                .await
+                .forward::<CommitError>("Failed to compare the file metadata")?
         {
             if !globals.force() {
                 lore_debug!(
@@ -6426,8 +6430,9 @@ pub(crate) fn merged_past_the_view(
             .excludes_tree(path, false, FilterMode::View)
 }
 
-/// Commits one file node, recording the modified time it read the file at and telling the
-/// operation what it stored ([`InstanceOperation::stored`]). A file whose
+/// Commits one file node, recording the modified time it read the file at, telling the operation
+/// what it stored ([`InstanceOperation::stored`]) and recording the SHA-256 of content it writes in
+/// the node's file metadata ([`metadata::sha256::record_committed`]), digested as it is written. A file whose
 /// content is taken from the staged node ([`takes_staged_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under another
@@ -6522,13 +6527,13 @@ fn commit_file(
                 if let Some(stored) = immutable::virtual_immutable(&source) {
                     stored
                 } else {
-                    let written = immutable::write_from_file_with_tracker(
+                    let (address, size, digest) = Box::pin(immutable::write_from_file_sha256(
                         repository.clone(),
                         &source,
                         node.address.context,
                         immutable::write_options_from_repository(repository.clone()),
-                        Some(tracker),
-                    )
+                        Some(tracker.clone()),
+                    ))
                     .await
                     .forward_with::<CommitError, _>(|| {
                         format!(
@@ -6536,8 +6541,22 @@ fn commit_file(
                             relative_path.as_str()
                         )
                     })?;
-                    stats.file_read(written.1);
-                    written
+                    stats.file_read(size);
+                    if !execution_context().globals().dry_run() {
+                        Box::pin(metadata::sha256::record_committed(
+                            &repository,
+                            &state,
+                            node_id,
+                            address.hash,
+                            digest,
+                            Some(tracker),
+                        ))
+                        .await
+                        .forward_any_with::<CommitError, _>(|| {
+                            format!("recording the SHA-256 of {relative_path}")
+                        })?;
+                    }
+                    (address, size)
                 };
             let mode = info.mode(node.mode);
             operation.stored(&relative_path, address, size_content, mode, info.mtime());

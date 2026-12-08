@@ -184,6 +184,7 @@ pub use types::deserialize_hash;
 /// Serde field-level helpers for hex encoding. Use with `#[serde(serialize_with = "...")]`.
 pub use types::serialize_hex;
 pub use write::ContentHashes;
+pub use write::ContentObserver;
 pub use write::CopyOutcome;
 pub use write::FileMatch;
 pub use write::FusedPublish;
@@ -202,6 +203,7 @@ pub use write::stored_in_flight;
 pub use write::write_content;
 pub use write::write_content_borrowed;
 pub use write::write_from_file;
+pub use write::write_from_file_observed;
 pub use write::write_raw;
 pub use write::write_resolved;
 pub use write::write_resolved_from_file;

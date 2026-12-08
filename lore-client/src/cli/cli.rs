@@ -300,11 +300,11 @@ pub enum LoreCommands {
     /// Clone a remote repository into the given path
     ///
     /// Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the
-    /// new instance for working offline instead. With it, as with `--cache`, cloning into an
-    /// instance that writes its files caches every file metadata block of the cloned revision, which
-    /// staging and committing write to, so both work without the remote, and fails if it cannot. A
-    /// bare or virtual instance writes no files and reads them from the remote when a command needs
-    /// them.
+    /// new instance for working offline instead. Cloning into an instance that writes its files
+    /// caches every file metadata block of the cloned revision and of the revisions its links pin,
+    /// which staging and committing write to, so both work without the remote. With `--offline` or `--cache` it fails if it cannot;
+    /// without, a block it could not cache is read from the remote when a command needs it, as a
+    /// bare or virtual instance, which writes no files, reads them all.
     Clone(repository::RepositoryCloneArgs),
 
     /// Stage changes for commit.

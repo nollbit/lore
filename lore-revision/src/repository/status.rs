@@ -51,6 +51,7 @@ use crate::lore_drain_tasks;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
 use crate::metadata::Metadata;
+use crate::node::Node;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -202,6 +203,10 @@ pub struct LoreRepositoryStatusFileEventData {
 
     /// Previous path of the file when it was moved or copied. Empty otherwise.
     pub from_path: LoreString,
+
+    /// Non-zero when only the file's metadata is staged: its content and path are unchanged.
+    #[serde(with = "u8_as_bool")]
+    pub flag_metadata: u8,
 }
 
 impl LoreRepositoryStatusFileEventData {
@@ -229,6 +234,27 @@ impl LoreRepositoryStatusFileEventData {
             flag_conflict_mine: change.flags.is_conflict_mine().into(),
             flag_conflict_theirs: change.flags.is_conflict_theirs().into(),
             from_path: change.move_source().map(|path| path.as_str()).into(),
+            flag_metadata: 0,
+        }
+    }
+
+    /// The staged change of `node`, a file at `path` whose metadata alone is staged.
+    pub fn staged_metadata(path: &str, node: &Node) -> Self {
+        LoreRepositoryStatusFileEventData {
+            path: LoreString::from(path),
+            size: node.size,
+            action: LoreFileAction::Keep,
+            r#type: node.node_type(),
+            flag_staged: 1,
+            flag_merged: 0,
+            flag_conflict: 0,
+            flag_conflict_unresolved: 0,
+            flag_conflict_automerged: 0,
+            flag_conflict_mine: 0,
+            flag_conflict_theirs: 0,
+            flag_dirty: 0,
+            from_path: LoreString::default(),
+            flag_metadata: 1,
         }
     }
 
@@ -239,6 +265,14 @@ impl LoreRepositoryStatusFileEventData {
     pub fn merged_as_string_short(&self) -> &'static str {
         if self.flag_merged != 0 {
             return "(M)";
+        }
+        ""
+    }
+
+    /// The marker of a change of the file's metadata alone, empty for any other change.
+    pub fn metadata_as_string_short(&self) -> &'static str {
+        if self.flag_metadata != 0 {
+            return "(metadata)";
         }
         ""
     }
@@ -1206,6 +1240,47 @@ async fn report_staged_diffs(
     Ok(())
 }
 
+/// Reports each file of `state_staged` below one of `paths` whose file metadata alone is staged:
+/// its metadata blob differs from the one its node holds in `state_current`, and the node carries
+/// no staged change, which [`report_staged_diffs`] reports. Files of layers and links are left out.
+async fn report_staged_file_metadata(
+    repository: &Arc<RepositoryContext>,
+    paths: &[Option<RelativePath>],
+    state_current: &State,
+    state_staged: &State,
+) -> Result<(), StatusError> {
+    let nodes = state_staged
+        .file_metadata_blobs_differing(repository, state_current)
+        .await
+        .forward::<StatusError>("comparing the staged file metadata")?;
+    for node_id in nodes {
+        let node = state_staged
+            .node(repository.clone(), node_id)
+            .await
+            .forward::<StatusError>("reading a node with staged file metadata")?;
+        if !node.is_file() || node.is_discarded() || node.is_staged() {
+            continue;
+        }
+        let path = state_staged
+            .node_path(repository.clone(), node_id)
+            .await
+            .forward::<StatusError>("finding the path of a node with staged file metadata")?;
+        let path = RelativePath::new_from_initial_path(&path)
+            .forward::<StatusError>("reading the path of a node with staged file metadata")?;
+        if paths.iter().any(|selected| {
+            selected
+                .as_ref()
+                .is_none_or(|selected| selected.covers_ignore_case(&path))
+        }) {
+            event::LoreEvent::RepositoryStatusFile(
+                LoreRepositoryStatusFileEventData::staged_metadata(path.as_str(), &node),
+            )
+            .send();
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `source_path` to the work needed to count its subtree, labelling
 /// descendant paths under `mount_path` for view filtering. The two differ for
 /// a layer: the node is resolved at the layer's `source_path` while paths are
@@ -1983,6 +2058,7 @@ async fn report_tree_diffs(
                 let cleared = diff.cleared_links.clone();
                 report_staged_diffs(repository, paths, state_current, state_staged, layers, diff)
                     .await?;
+                report_staged_file_metadata(repository, paths, state_current, state_staged).await?;
                 cleared_links = std::mem::take(&mut *cleared.lock());
             }
 

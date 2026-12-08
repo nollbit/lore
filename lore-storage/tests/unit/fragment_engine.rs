@@ -215,6 +215,7 @@ async fn a_file_holding_less_than_its_measured_size_is_rejected() {
         None,
         lore_storage::write_tracker::WriteContext::none(),
         None,
+        None,
     )
     .await
     .expect_err("a fragment list with no entries must not be written");

@@ -404,13 +404,10 @@ fn plant(external: &TempDir, files: &[(&str, &[u8])]) {
 }
 
 /// The most allocations one of a run of warm CREATEs makes on a mount of the last of
-/// `revisions`, whose tree records file metadata as `records_file_metadata` says.
+/// `revisions`, whose tree records file metadata.
 // The CREATEs go through the mount, as a user's do.
 #[allow(clippy::disallowed_methods)]
-async fn create_max_allocations(
-    revisions: &[&[(&str, &[u8])]],
-    records_file_metadata: bool,
-) -> u64 {
+async fn create_max_allocations(revisions: &[&[(&str, &[u8])]]) -> u64 {
     const ROUNDS: usize = 8;
     let external = TempDir::new("lore-fuse-allocations-metadata-");
     let m = Box::pin(mount_writable_over_revisions(&external, revisions)).await;
@@ -422,9 +419,8 @@ async fn create_max_allocations(
         )
         .await
         .expect("the tree");
-    assert_eq!(
+    assert!(
         !tree.hash_file_metadata.is_zero(),
-        records_file_metadata,
         "the tree records file metadata"
     );
     let root = m.root.clone();
@@ -896,8 +892,8 @@ mod needs_fuse {
         m.shutdown().await;
     }
 
-    /// Warm CREATEs in a tree that records file metadata, two commits in, allocate as many times as
-    /// in a tree that records none, within CREATE's budget: new nodes take fresh blocks, so neither
+    /// Warm CREATEs in a tree two commits in allocate as many times as in a tree one commit in, both
+    /// recording file metadata, within CREATE's budget: new nodes take fresh blocks, so neither
     /// reads file metadata.
     #[tokio::test(flavor = "current_thread")]
     async fn create_over_a_tree_recording_file_metadata_stays_within_its_budget() {
@@ -905,11 +901,11 @@ mod needs_fuse {
         let _counting = COUNTING.lock().await;
         let first: [(&str, &[u8]); 2] = [("tracked.o", b"one"), ("other.o", b"o")];
         let second: [(&str, &[u8]); 1] = [("tracked.o", b"two")];
-        let plain = Box::pin(create_max_allocations(&[&first], false)).await;
-        let recorded = Box::pin(create_max_allocations(&[&first, &second], true)).await;
+        let plain = Box::pin(create_max_allocations(&[&first])).await;
+        let recorded = Box::pin(create_max_allocations(&[&first, &second])).await;
         println!(
-            "CREATE max_allocations: {recorded} over a tree recording file metadata, {plain} over one \
-         recording none (budget {CREATE_ALLOCATION_BUDGET})"
+            "CREATE max_allocations: {recorded} two commits in, {plain} one commit \
+         in (budget {CREATE_ALLOCATION_BUDGET})"
         );
         assert_eq!(
             recorded, plain,

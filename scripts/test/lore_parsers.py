@@ -100,6 +100,8 @@ class FileDescription:
     local_hash: str = ""
     filtered_size: str = ""
     status: str = ""
+    # The file's metadata entries, by key as printed.
+    metadata: dict[str, str] = dc_field(default_factory=dict)
 
 
 @dataclass
@@ -525,16 +527,21 @@ def parse_file_info(output: str):
     for section in re.split(r"(?=Path)", output):
         if section == "":
             continue
+        known = {described.name for described in fields(FileDescription)}
         result = {}
+        metadata = {}
         for line in section.splitlines():
             split_line = line.split(":", 1)
             if len(split_line) < 2:
                 logger.critical(f'file_info: Issue finding header in line "{line}"')
                 continue
-            (header, value) = (split_line[0].strip().lower(), split_line[1].strip())
-            header = "_".join(header.split())
-            result[header] = value
-        results.append(FileDescription(**result))
+            (key, value) = (split_line[0].strip(), split_line[1].strip())
+            header = "_".join(key.lower().split())
+            if header in known and header != "metadata":
+                result[header] = value
+            else:
+                metadata[key] = value
+        results.append(FileDescription(**result, metadata=metadata))
     return results
 
 

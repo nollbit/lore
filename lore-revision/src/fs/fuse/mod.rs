@@ -38,6 +38,7 @@ pub mod operation;
 pub mod prefetch;
 pub mod read;
 pub mod served;
+mod sha256_cache;
 pub mod spelling;
 pub mod swap;
 pub mod view;

@@ -252,6 +252,10 @@ pub struct RepositoryCloneArgs {
     /// Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
     #[clap(long, value_name = "bytes")]
     max_size: Option<NonZeroU64>,
+
+    /// Serve each file's SHA-256 as the `user.sha256` extended attribute of the new instance's mount, recording `vfs.sha256_xattr` in its config. Needs `--vfs fuse`
+    #[clap(long, action)]
+    vfs_sha256_xattr: bool,
 }
 
 #[derive(Args)]
@@ -384,11 +388,11 @@ pub enum RepositoryCommands {
     /// Clone a remote repository into the given path
     ///
     /// Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the
-    /// new instance for working offline instead. With it, as with `--cache`, cloning into an
-    /// instance that writes its files caches every file metadata block of the cloned revision, which
-    /// staging and committing write to, so both work without the remote, and fails if it cannot. A
-    /// bare or virtual instance writes no files and reads them from the remote when a command needs
-    /// them.
+    /// new instance for working offline instead. Cloning into an instance that writes its files
+    /// caches every file metadata block of the cloned revision and of the revisions its links pin,
+    /// which staging and committing write to, so both work without the remote. With `--offline` or `--cache` it fails if it cannot;
+    /// without, a block it could not cache is read from the remote when a command needs it, as a
+    /// bare or virtual instance, which writes no files, reads them all.
     Clone(Box<RepositoryCloneArgs>),
 
     /// Delete a repository
@@ -412,7 +416,7 @@ pub enum RepositoryCommands {
     /// Instance management
     Instance(RepositoryInstanceArgs),
 
-    /// Read a configuration value
+    /// Read or set a configuration value
     #[command(name = "config")]
     Config(RepositoryConfigArgs),
 
@@ -487,12 +491,29 @@ pub struct RepositoryConfigArgs {
 pub enum RepositoryConfigCommands {
     /// Get a configuration value
     Get(RepositoryConfigGetArgs),
+
+    /// Set a configuration value
+    ///
+    /// Only `vfs.sha256_xattr` can be set, to true or false, on a FUSE instance: whether its mount
+    /// serves each file's SHA-256 as the user.sha256 extended attribute. A mount reads it when it
+    /// is made, so a mounted instance serves the new value once the service mounts it again: stop
+    /// the service with `lore service stop` from outside the instance, and the next command starts
+    /// it and mounts the instance.
+    Set(RepositoryConfigSetArgs),
 }
 
 #[derive(Args)]
 pub struct RepositoryConfigGetArgs {
-    /// The configuration key to read
+    /// The configuration key to read: `remote_url`, identity or `vfs.sha256_xattr`
     pub key: String,
+}
+
+#[derive(Args)]
+pub struct RepositoryConfigSetArgs {
+    /// The configuration key to set: `vfs.sha256_xattr`
+    pub key: String,
+    /// The value to set: true or false
+    pub value: String,
 }
 
 #[derive(Args)]
@@ -747,12 +768,13 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
                 );
             } else {
                 println!(
-                    "{}{}{} {} {}",
+                    "{}{}{} {} {}{}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.path.as_str(), file.r#type),
                     file.merged_as_string_short(),
+                    file.metadata_as_string_short(),
                 );
             }
         }
@@ -1152,6 +1174,7 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
         dependency_depth_limit: args.dependency_depth_limit,
         max_capacity: args.max_capacity.map_or(0, NonZeroU64::get),
         max_size: args.max_size.map_or(0, NonZeroU64::get),
+        vfs_sha256_xattr: args.vfs_sha256_xattr.into(),
     };
 
     let start = std::time::Instant::now();
@@ -1822,6 +1845,9 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
             RepositoryConfigCommands::Get(get_args) => {
                 handle_repository_config_get(globals, &get_args.key)
             }
+            RepositoryConfigCommands::Set(set_args) => {
+                handle_repository_config_set(globals, set_args)
+            }
         },
         RepositoryCommands::UpdatePath => handle_repository_update_path(globals),
     }
@@ -1918,6 +1944,35 @@ fn handle_repository_config_get(globals: LoreGlobalArgs, key: &str) -> u8 {
             LoreEvent::Complete(_) => {}
             LoreEvent::RepositoryConfigGet(data) => {
                 println!("{}", data.value);
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, args.into(), callback) as u8;
+}
+
+fn handle_repository_config_set(globals: LoreGlobalArgs, args: &RepositoryConfigSetArgs) -> u8 {
+    let key = args.key.clone();
+    let value = args.value.clone();
+    let dry_run = globals.dry_run();
+    let args = lore::repository::LoreRepositoryConfigSetArgs {
+        key: LoreString::from(args.key.as_str()),
+        value: LoreString::from(args.value.as_str()),
+    };
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::Complete(data) if data.status == 0 => {
+                println!(
+                    "{} {key} to {value}. A mounted instance serves it once mounted again: run \
+                     `lore service stop` outside the instance, and the next command mounts it",
+                    if dry_run { "Would set" } else { "Set" }
+                );
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);

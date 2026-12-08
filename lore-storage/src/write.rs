@@ -1774,8 +1774,8 @@ pub async fn write_content_borrowed(
 /// A `path` that does not exist or does not name a regular file is `InvalidArguments`; see
 /// [`ContentSource::open`]. A zero-length file yields the zero-hash address without being read.
 ///
-/// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+/// Returns [`write_from_file_observed`]'s future, without a future of its own.
+#[allow(clippy::too_many_arguments)]
 pub fn write_from_file(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
@@ -1785,6 +1785,36 @@ pub fn write_from_file(
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
 ) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    write_from_file_observed(
+        store,
+        partition,
+        source,
+        context,
+        flags,
+        remote_session,
+        writes,
+        None,
+    )
+}
+
+/// Sees the content a write stores, each byte once and in order, a hole as zeros.
+pub type ContentObserver<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+/// [`write_from_file`], handing `observe` the content from the same reads that store it, so a
+/// caller can digest what it stored without reading it back. A zero-length file hands it nothing.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_from_file_observed<'a>(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    source: &'a ContentSource<'_>,
+    context: Context,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    mut observe: Option<ContentObserver<'a>>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> + 'a {
     async move {
         let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
         let _count_permit = file_count_limit_acquire()
@@ -1817,6 +1847,9 @@ pub fn write_from_file(
             let buffer = handle.read_all(size).await.map_err(|err| {
                 StorageError::internal_with_context(err, &format!("read content: {source}"))
             })?;
+            if let Some(observe) = observe.as_mut() {
+                observe(&buffer);
+            }
             let address = write_single_fragment(
                 store,
                 partition,
@@ -1845,6 +1878,7 @@ pub fn write_from_file(
                 remote_session,
                 writes,
                 None,
+                observe,
             )
             .await?;
         Ok(StoreResult {
@@ -1947,6 +1981,7 @@ pub async fn write_resolved_from_file(
                 remote_session.clone(),
                 writes,
                 publish.clone(),
+                None,
             )
             .await?;
         StoreResult {
@@ -2263,6 +2298,7 @@ impl<'a> ContentHashMemo<'a> {
             WriteOptions::default().no_remote_write().hash_only(),
             None,
             WriteContext::none(),
+            None,
             None,
         )
         .await?;

@@ -48,6 +48,7 @@ use lore_fuse::transport::Notifier;
 use lore_storage::ContentSource;
 use lore_storage::local::store_lock::StoreHold;
 use smallvec::SmallVec;
+use zerocopy::IntoBytes;
 
 use crate::filter::FilterStates;
 use crate::fs::fuse::FuseProviderError;
@@ -94,6 +95,8 @@ use crate::fs::fuse::read::readahead_wanted;
 use crate::fs::fuse::read::start_readahead;
 use crate::fs::fuse::served::Served;
 use crate::fs::fuse::served::ServedCell;
+use crate::fs::fuse::sha256_cache::SHA256_CACHE_ENTRIES;
+use crate::fs::fuse::sha256_cache::Sha256Cache;
 use crate::fs::fuse::spelling::DEFAULT_TIMEOUTS;
 use crate::fs::fuse::spelling::SpellingRecord;
 use crate::fs::fuse::swap::NotificationSink;
@@ -111,15 +114,20 @@ use crate::fs::prefetch::PrefetchTasks;
 use crate::global::external_dir::WRITE_DIR;
 use crate::hash::hash_string;
 use crate::lore_warn;
+use crate::metadata::Metadata;
+use crate::metadata::sha256;
 use crate::node::BLOCK_NODE_COUNT;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeExtFlags;
+use crate::node::NodeFileMetadata;
+use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeNameError;
 use crate::node::ROOT_NODE;
+use crate::node::node_to_file_metadata;
 use crate::repository::RepositoryContext;
 use crate::repository::SharedRemote;
 use crate::state::Content;
@@ -138,6 +146,10 @@ use crate::util::path::RelativePath;
 pub(crate) const MAX_DEPTH: usize = 4096;
 
 const DIR_MODE: u32 = libc::S_IFDIR | 0o555;
+
+/// The extended attribute holding a file's SHA-256, 32 raw bytes, as Bazel's
+/// `--unix_digest_hash_attribute_name` reads it.
+pub const SHA256_XATTR: &[u8] = b"user.sha256";
 
 /// Most times a request starts again that found a local file's host file absent while a
 /// commit's flip held it aside ([`FuseFilesystem::settled_at`]).
@@ -286,6 +298,11 @@ pub struct FuseFilesystem {
     lookup_hook: OnceLock<LookupHook>,
     /// Files commits flipped to the revision, and files they left dirty.
     commit_outcomes: [AtomicU64; 2],
+    /// Whether GETXATTR serves [`SHA256_XATTR`]; while off it answers `ENOSYS`, which the kernel
+    /// keeps for the connection.
+    sha256_xattr: AtomicBool,
+    /// The digests [`SHA256_XATTR`] answered, by the hash of the content address each describes.
+    sha256s: Sha256Cache,
     /// Operations that have served a file's content and not yet ended
     /// ([`FuseFilesystem::commit_reading`]).
     commits_reading: AtomicUsize,
@@ -1238,6 +1255,8 @@ impl FuseFilesystem {
             commit_hook: OnceLock::new(),
             lookup_hook: OnceLock::new(),
             commit_outcomes: [AtomicU64::new(0), AtomicU64::new(0)],
+            sha256_xattr: AtomicBool::new(false),
+            sha256s: Sha256Cache::new(SHA256_CACHE_ENTRIES),
             commits_reading: AtomicUsize::new(0),
             lookup_refusals: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
         }))
@@ -1589,6 +1608,18 @@ impl FuseFilesystem {
         self.fragment_cache.set_sequential_prefetch(on);
     }
 
+    /// Switches serving each store-served file's SHA-256 as the extended attribute
+    /// [`SHA256_XATTR`]. Set before the session starts: while off, GETXATTR answers `ENOSYS`, and
+    /// the kernel sends none again for the connection. Off by default.
+    pub fn set_sha256_xattr(&self, on: bool) {
+        self.sha256_xattr.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether GETXATTR serves [`SHA256_XATTR`].
+    pub fn sha256_xattr(&self) -> bool {
+        self.sha256_xattr.load(Ordering::Relaxed)
+    }
+
     pub fn recorded_times(&self) -> &RecordedTimes {
         &self.recorded
     }
@@ -1838,6 +1869,55 @@ impl FuseFilesystem {
     ) -> Option<&'a Arc<RepositoryContext>> {
         self.state_of(served, source)
             .map(|(_, repository)| repository)
+    }
+
+    /// The SHA-256 of the `size` bytes of node `node` of the State numbered `source`, whose content
+    /// address has the hash `address_hash`: the SHA-256 of no bytes for an empty file, and
+    /// otherwise the digest the node's file metadata records for that address. `None` where it
+    /// records none, the address is zero, as a staged node's is, or the metadata cannot be read.
+    async fn recorded_sha256(
+        &self,
+        source: u32,
+        node: NodeID,
+        address_hash: Hash,
+        size: u64,
+    ) -> Option<Hash> {
+        if size == 0 {
+            return Some(crate::immutable::sha256(&[]));
+        }
+        if address_hash.is_zero() {
+            return None;
+        }
+        if let Some(digest) = self.sha256s.get(&address_hash) {
+            return Some(digest);
+        }
+        let served = self.served.load();
+        let (state, repository) = self.state_of(&served, source)?;
+        let metadata_node = node_to_file_metadata(node);
+        let metadata = self
+            .scoped(async {
+                let block = state
+                    .try_block_file_metadata_existing(
+                        repository.clone(),
+                        NodeFileMetadataBlock::index(metadata_node),
+                    )
+                    .await
+                    .ok()??;
+                let metadata = block
+                    .read()
+                    .node(NodeFileMetadata::index(metadata_node))
+                    .metadata;
+                if metadata.is_zero() {
+                    return None;
+                }
+                Metadata::deserialize(repository.clone(), metadata)
+                    .await
+                    .ok()
+            })
+            .await?;
+        let digest = sha256::recorded_for(&metadata, address_hash)?;
+        self.sha256s.insert(address_hash, digest);
+        Some(digest)
     }
 
     /// The path of directory `ino`, which a listing build filters its children by.
@@ -3823,6 +3903,43 @@ impl Filesystem for FuseFilesystem {
 
     async fn readlink(&self, _req: &RequestInfo, ino: u64, out: &mut [u8]) -> Result<usize, Errno> {
         self.readlink_node(ino, out)
+    }
+
+    async fn getxattr(
+        &self,
+        _req: &RequestInfo,
+        ino: u64,
+        name: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        if !self.sha256_xattr() {
+            return Err(Errno::ENOSYS);
+        }
+        if name != SHA256_XATTR {
+            return Err(Errno::ENODATA);
+        }
+        let (address, size, source, node) = {
+            let entry = self.inodes.get(ino).ok_or(Errno::ENOENT)?;
+            match entry.kind {
+                InodeKind::File {
+                    local: false,
+                    address,
+                    size,
+                    source,
+                    ..
+                } => (address, size, source, entry.node),
+                _ => return Err(Errno::ENODATA),
+            }
+        };
+        let digest = self
+            .recorded_sha256(source, node, address.hash, size)
+            .await
+            .ok_or(Errno::ENODATA)?;
+        let out = out
+            .get_mut(..digest.as_bytes().len())
+            .ok_or(Errno::ERANGE)?;
+        out.copy_from_slice(digest.as_bytes());
+        Ok(out.len())
     }
 
     async fn symlink(

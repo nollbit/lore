@@ -1529,6 +1529,7 @@ fn each_instance_keeps_its_records_where_its_kind_and_its_stores_say() {
             vfs: Some(VfsConfig {
                 vfs_type,
                 base_time: None,
+                sha256_xattr: None,
             }),
             ..RepositoryConfig::default()
         };

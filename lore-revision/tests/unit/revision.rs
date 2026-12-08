@@ -40,11 +40,15 @@ mod merge_local_work;
 #[cfg(unix)]
 mod merge_modes;
 mod merge_moves;
+mod metadata_only_commit;
+mod metadata_only_status;
 mod mode_flags;
 mod moved_out;
 mod remote_comparison;
 mod replaced_mounts;
 mod resolve;
+mod sha256_backfill;
+mod sha256_record;
 mod stale_directory;
 mod sync;
 mod sync_hold;

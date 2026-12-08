@@ -80,6 +80,7 @@ pub fn shared_store_config(store: &Path, vfs_type: VfsType) -> RepositoryConfig 
         vfs: Some(VfsConfig {
             vfs_type,
             base_time: None,
+            sha256_xattr: None,
         }),
         ..Default::default()
     }

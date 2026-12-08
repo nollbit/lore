@@ -430,6 +430,10 @@ pub async fn add(
         .await
         .forward::<LayerError>("Failed deserializing state")?;
 
+    layer_state
+        .cache_for_offline_work(layer_repository.clone())
+        .await;
+
     lore_debug!("Find layer revision source node for {source_path}");
     let layer_found = layer_state
         .locate_node(layer_repository.clone(), source_path.as_str())
@@ -985,6 +989,9 @@ pub(crate) async fn sync_in_operation(
     options: SyncOptions,
 ) -> Result<(), LayerError> {
     let stats: Arc<SyncRealizeStats> = Arc::default();
+    state_target
+        .cache_for_offline_work(repository_target.clone())
+        .await;
     let current = drawn_subtree_state(
         &repository_current,
         &state_current,

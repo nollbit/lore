@@ -236,6 +236,44 @@ impl RepositoryConfig {
             .and_then(|vfs_config| vfs_config.base_time)
             .unwrap_or_else(util::time::timestamp)
     }
+
+    /// Whether a FUSE instance serves each file's SHA-256 as the `user.sha256` extended
+    /// attribute: the config's `vfs.sha256_xattr`, off where it holds none.
+    pub fn vfs_sha256_xattr(&self) -> bool {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs_config| vfs_config.sha256_xattr)
+            .unwrap_or(false)
+    }
+
+    /// The value of `key` as `lore repository config get` prints it: `remote_url`, `identity` or
+    /// `vfs.sha256_xattr`. `None` for any other key.
+    pub fn value(&self, key: &str) -> Option<String> {
+        match key {
+            "remote_url" => Some(self.remote_url.clone().unwrap_or_default()),
+            "identity" => Some(self.identity.clone().unwrap_or_default()),
+            "vfs.sha256_xattr" => Some(self.vfs_sha256_xattr().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Sets `key` to `value`, parsed from text. Only `vfs.sha256_xattr` can be set, to `true` or
+    /// `false`, and only on a FUSE instance's config ([`VfsConfig::set_sha256_xattr`]).
+    pub fn set_value(&mut self, key: &str, value: &str) -> Result<(), InvalidArguments> {
+        match key {
+            "vfs.sha256_xattr" => {
+                let on = value
+                    .parse::<bool>()
+                    .map_err(|_not_bool| InvalidArguments {
+                        reason: format!("vfs.sha256_xattr is true or false, not '{value}'"),
+                    })?;
+                self.vfs.get_or_insert_default().set_sha256_xattr(on)
+            }
+            _ => Err(InvalidArguments {
+                reason: format!("'{key}' can't be set: the one key that can is vfs.sha256_xattr"),
+            }),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
@@ -338,6 +376,28 @@ pub struct VfsConfig {
     pub vfs_type: VfsType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_time: Option<u64>,
+    /// Whether a FUSE instance serves each file's SHA-256 as the `user.sha256` extended
+    /// attribute. While off, the kernel answers every extended attribute request on the mount
+    /// without asking the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_xattr: Option<bool>,
+}
+
+impl VfsConfig {
+    /// Sets [`Self::sha256_xattr`], which only a FUSE instance serves: refused for any other VFS.
+    pub fn set_sha256_xattr(&mut self, on: bool) -> Result<(), InvalidArguments> {
+        if self.vfs_type != VfsType::Fuse {
+            return Err(InvalidArguments {
+                reason: format!(
+                    "Only a FUSE instance serves the user.sha256 attribute, not one with the {} \
+                     VFS",
+                    self.vfs_type
+                ),
+            });
+        }
+        self.sha256_xattr = Some(on);
+        Ok(())
+    }
 }
 
 /// Decides whether the automatic incremental background GC (evictor + compactor) is
@@ -1689,6 +1749,15 @@ impl RepositoryContext {
         }
     }
 
+    /// This context reading and writing content through `immutable_store`.
+    #[lore_macro::test_pub]
+    pub(crate) fn with_immutable_store(&self, immutable_store: Arc<dyn ImmutableStore>) -> Self {
+        RepositoryContext {
+            immutable_store,
+            ..self.inherited()
+        }
+    }
+
     pub fn disable_cache(&self) -> bool {
         self.settings.disable_cache.load(Ordering::Relaxed)
     }
@@ -2293,6 +2362,14 @@ pub fn load_repository_config_from_dot_dir(
     let config_path = dot_path.join(CONFIG);
 
     load_config(config_path.as_path())
+}
+
+/// Writes `config` as the repository config in the Lore directory `dot_path`.
+pub async fn save_repository_config_to_dot_dir(
+    dot_path: &Path,
+    config: &RepositoryConfig,
+) -> Result<(), RepositoryError> {
+    save_config(dot_path.join(CONFIG), config).await
 }
 
 pub fn load_repository_config(path: impl AsRef<Path>) -> Result<RepositoryConfig, RepositoryError> {

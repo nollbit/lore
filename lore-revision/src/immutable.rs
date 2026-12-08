@@ -700,6 +700,40 @@ pub fn write_from_file_with_tracker(
     })
 }
 
+/// [`write_from_file_with_tracker`] answering also the SHA-256 of the content it stores, digested
+/// from the reads that store it rather than read back from the store.
+pub async fn write_from_file_sha256(
+    repository: Arc<RepositoryContext>,
+    source: &lore_storage::ContentSource<'_>,
+    context: Context,
+    flags: WriteOptions,
+    tracker: Option<Arc<lore_storage::write_tracker::WriteTracker>>,
+) -> Result<(Address, u64, Hash), ImmutableError> {
+    let session = if flags.remote_write {
+        resolve_session(&repository)
+    } else {
+        None
+    };
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let written = lore_storage::write_from_file_observed(
+        repository.immutable_store(),
+        repository.id,
+        source,
+        context,
+        flags,
+        session,
+        write_context(tracker),
+        Some(&mut |bytes: &[u8]| digest.update(bytes)),
+    )
+    .await
+    .forward::<ImmutableError>("writing immutable content from file")?;
+    Ok((
+        written.address,
+        written.size_content,
+        sha256_hash(digest.finish()),
+    ))
+}
+
 /// The hash of the address the content of `source` would be stored under.
 ///
 /// Whether a file still holds content already stored is [`file_matches`], which measures against
@@ -747,6 +781,58 @@ pub async fn read_source(
             .await
             .forward::<ImmutableError>("reading file"),
     }
+}
+
+/// The SHA-256 of `content`.
+pub fn sha256(content: &[u8]) -> Hash {
+    sha256_hash(ring::digest::digest(&ring::digest::SHA256, content))
+}
+
+/// Chunks a stream [`sha256_of_stored`] hashes holds ahead of the digest.
+const SHA256_STREAM_DEPTH: usize = 4;
+
+/// The SHA-256 of the `size` bytes `repository`'s store holds under `address`, streamed in content
+/// order through one walk of its fragment tree, and fetched from the remote where the local store
+/// holds them no longer. Zero bytes are not read.
+pub async fn sha256_of_stored(
+    repository: &Arc<RepositoryContext>,
+    address: Address,
+    size: u64,
+) -> Result<Hash, ImmutableError> {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    if size != 0 {
+        let options = read_options_from_repository(repository);
+        let (fragment, buffer) = load_root(repository.clone(), address, options).await?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(SHA256_STREAM_DEPTH);
+        let streamed = stream_root(
+            repository.clone(),
+            address,
+            fragment,
+            buffer,
+            None,
+            options,
+            sender,
+        )
+        .await?;
+        let mut hashed = 0u64;
+        while let Some(chunk) = receiver.recv().await {
+            let chunk = chunk.forward_with::<ImmutableError, _>(|| format!("hashing {address}"))?;
+            digest.update(&chunk);
+            hashed += chunk.len() as u64;
+        }
+        if hashed != size || streamed != size {
+            return Err(ImmutableError::internal(format!(
+                "hashing {address}: read {hashed} of {size} bytes"
+            )));
+        }
+    }
+    Ok(sha256_hash(digest.finish()))
+}
+
+fn sha256_hash(digest: ring::digest::Digest) -> Hash {
+    let mut hash = Hash::default();
+    hash.data_mut().copy_from_slice(digest.as_ref());
+    hash
 }
 
 /// The address and size of content a virtual filesystem serves from the immutable store, and

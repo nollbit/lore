@@ -974,7 +974,12 @@ pub(crate) async fn sync(
     with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
-            let _ = cache_state.cache_fragments(cache_repository, false).await;
+            let _ = cache_state
+                .cache_fragments(cache_repository.clone(), true)
+                .await;
+            cache_state
+                .cache_linked_file_metadata(cache_repository)
+                .await;
         });
         realize_joining(
             cache_task,

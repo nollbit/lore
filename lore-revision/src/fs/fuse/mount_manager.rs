@@ -23,6 +23,7 @@ use lore_error_set::ForwardStrict;
 use lore_error_set::WrapInternal;
 
 use crate::fs::fuse::mount::FuseMount;
+use crate::fs::fuse::mount::MountSettings;
 use crate::fs::mount_manager::MountManagerError;
 use crate::fs::mount_manager::MountRecord;
 use crate::fs::mount_manager::PendingFuseMount;
@@ -167,7 +168,7 @@ async fn mount_at_current(
         state,
         mount_path.as_ref(),
         instance_id,
-        config.vfs_base_time(),
+        MountSettings::of(config),
         external,
     )
     .await
@@ -388,7 +389,7 @@ impl FuseMountManager {
                 repository_path.display()
             )));
         }
-        let base_time = repository_config.vfs_base_time();
+        let settings = MountSettings::of(repository_config);
         // Made in the caller's context, as the external directory is: its connect authenticates
         // as the caller, with the credentials the call supplied, and the mount serving that
         // caller's instance holds the connection for its life.
@@ -400,7 +401,7 @@ impl FuseMountManager {
                 State::new(),
                 mount_path.as_ref(),
                 instance_id,
-                base_time,
+                settings,
                 external,
             )))
             .await

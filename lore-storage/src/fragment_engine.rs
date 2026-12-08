@@ -27,6 +27,7 @@ use crate::types::Context;
 use crate::types::Fragment;
 use crate::types::FragmentReference;
 use crate::types::Partition;
+use crate::write::ContentObserver;
 use crate::write::FragmentOptions;
 use crate::write::FusedPublish;
 use crate::write::Payload;
@@ -223,6 +224,8 @@ pub async fn write_fragmented(
 /// `publish` fuses a `KeyType::Resolve` mapping into the upload of the tree's top-level fragment,
 /// as it does in [`write_fragmented`]: publishing a file costs no round trip beyond the ones its
 /// content already costs.
+///
+/// `observe` is handed each chunk as it is cut, in content order, and each hole as zeros.
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_fragmented_from_file(
@@ -235,6 +238,7 @@ pub(crate) async fn write_fragmented_from_file(
     remote_session: Option<Arc<StorageSession>>,
     writes: WriteContext,
     publish: Option<Arc<FusedPublish>>,
+    mut observe: Option<ContentObserver<'_>>,
 ) -> Result<(Address, bool, bool), StorageError> {
     let mut tasks = JoinSet::<Result<StoredChunk, StorageError>>::new();
 
@@ -264,8 +268,16 @@ pub(crate) async fn write_fragmented_from_file(
         }
 
         let (chunk_offset, chunk_buffer) = match chunk {
-            Chunk::Data { offset, data } => (offset as usize, data),
-            Chunk::Hole { offset, .. } => {
+            Chunk::Data { offset, data } => {
+                if let Some(observe) = observe.as_mut() {
+                    observe(&data);
+                }
+                (offset as usize, data)
+            }
+            Chunk::Hole { offset, len } => {
+                if let Some(observe) = observe.as_mut() {
+                    observe_zeros(observe, len);
+                }
                 results
                     .entries
                     .push(StoredChunk::hole(chunk_index, offset as usize, context));
@@ -336,6 +348,16 @@ pub(crate) async fn write_fragmented_from_file(
         publish,
     )
     .await
+}
+
+/// Hands `observe` `len` zero bytes.
+fn observe_zeros(observe: &mut ContentObserver<'_>, mut len: u64) {
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    while len != 0 {
+        let step = len.min(ZEROS.len() as u64) as usize;
+        observe(&ZEROS[..step]);
+        len -= step as u64;
+    }
 }
 
 /// What one stored chunk reports back: where its reference belongs in the fragment list, where

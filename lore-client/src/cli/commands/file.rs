@@ -117,6 +117,13 @@ pub struct FileMetadataSetArgs {
     binary: bool,
 }
 
+#[derive(Args)]
+pub struct FileMetadataSha256Args {
+    /// Files and directories to record under, the whole tree where none are given
+    #[clap(value_name = "paths")]
+    paths: Vec<String>,
+}
+
 #[derive(Subcommand)]
 pub enum FileMetadataCommands {
     /// Clear metadata for a staged file
@@ -127,6 +134,14 @@ pub enum FileMetadataCommands {
 
     /// Set metadata on for a staged file
     Set(FileMetadataSetArgs),
+
+    /// Record the SHA-256 of committed files whose metadata lacks it.
+    ///
+    /// Each file under the paths whose metadata records no SHA-256 for its current content gets
+    /// one, computed from the stored content rather than the working tree. Files changed locally,
+    /// which their commit records, and links are skipped. The records are staged: commit and push
+    /// them to share them. With `--dry-run`, reports what it would record.
+    Sha256(FileMetadataSha256Args),
 }
 
 #[derive(Args)]
@@ -1169,6 +1184,37 @@ pub fn handle_file_metadata_set(globals: LoreGlobalArgs, args: &FileMetadataSetA
     return run_command(globals, set_args.into(), callback) as u8;
 }
 
+pub fn handle_file_metadata_sha256(globals: LoreGlobalArgs, args: &FileMetadataSha256Args) -> u8 {
+    let sha256_args = LoreFileMetadataSha256Args {
+        paths: LoreArray::from_vec(args.paths.iter().map(LoreString::from).collect()),
+    };
+
+    let _spinner = ProgressBar::new_spinner("Recording SHA-256 digests...");
+    let dry_run = globals.dry_run();
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::MetadataSha256(data) => {
+                println!(
+                    "{} {}, already had {}, skipped {}",
+                    if dry_run { "Would record" } else { "Recorded" },
+                    data.recorded,
+                    data.present,
+                    data.skipped
+                );
+            }
+            LoreEvent::Complete(_) => {}
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    run_command(globals, sha256_args.into(), callback) as u8
+}
+
 fn stage_info_display(count: &LoreFileStageCountData) -> String {
     if count.total_count == 0 {
         return "No changes staged".to_string();
@@ -2032,6 +2078,9 @@ pub fn handle_file_metadata_commands(cmd: &FileMetadataCommands, globals: LoreGl
         }
         FileMetadataCommands::Set(args) => {
             return handle_file_metadata_set(globals, args);
+        }
+        FileMetadataCommands::Sha256(args) => {
+            return handle_file_metadata_sha256(globals, args);
         }
     }
 }

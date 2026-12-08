@@ -50,6 +50,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository instance clone`↴](#lore-repository-instance-clone)
 * [`lore repository config`↴](#lore-repository-config)
 * [`lore repository config get`↴](#lore-repository-config-get)
+* [`lore repository config set`↴](#lore-repository-config-set)
 * [`lore repository update-path`↴](#lore-repository-update-path)
 * [`lore branch`↴](#lore-branch)
 * [`lore branch list`↴](#lore-branch-list)
@@ -115,6 +116,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore file metadata clear`↴](#lore-file-metadata-clear)
 * [`lore file metadata get`↴](#lore-file-metadata-get)
 * [`lore file metadata set`↴](#lore-file-metadata-set)
+* [`lore file metadata sha256`↴](#lore-file-metadata-sha256)
 * [`lore file dependency`↴](#lore-file-dependency)
 * [`lore file dependency add`↴](#lore-file-dependency-add)
 * [`lore file dependency remove`↴](#lore-file-dependency-remove)
@@ -294,7 +296,7 @@ Repository commands
 * `store` — Access the repository data store
 * `metadata` — Repository metadata operations
 * `instance` — Instance management
-* `config` — Read a configuration value
+* `config` — Read or set a configuration value
 * `update-path` — Update the stored path for this instance
 
 ## `lore repository status`
@@ -392,9 +394,10 @@ Create a repository in the given directory
 Clone a remote repository into the given path
 
 Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the new instance for working
-offline instead. With it, as with `--cache`, cloning into an instance that writes its files caches every file metadata
-block of the cloned revision, which staging and committing write to, so both work without the remote, and fails if it
-cannot. A bare or virtual instance writes no files and reads them from the remote when a command needs them.
+offline instead. Cloning into an instance that writes its files caches every file metadata block of the cloned revision
+and of the revisions its links pin, which staging and committing write to, so both work without the remote. With `--offline` or `--cache` it fails if it
+cannot; without, a block it could not cache is read from the remote when a command needs it, as a bare or virtual
+instance, which writes no files, reads them all.
 
 **Usage:** `lore repository clone [OPTIONS] <url> [path]`
 
@@ -447,6 +450,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+* `--vfs-sha256-xattr` — Serve each file's SHA-256 as the user.sha256 extended attribute of the new instance's mount, recording vfs.sha256_xattr in its config. Needs --vfs fuse
 
 ## `lore repository delete`
 
@@ -684,13 +688,14 @@ cloning lists one of its directories
 
 ## `lore repository config`
 
-Read a configuration value
+Read or set a configuration value
 
 **Usage:** `lore repository config <COMMAND>`
 
 ###### **Subcommands:**
 
 * `get` — Get a configuration value
+* `set` — Set a configuration value
 
 ## `lore repository config get`
 
@@ -700,7 +705,20 @@ Get a configuration value
 
 ###### **Arguments:**
 
-* `<KEY>` — The configuration key to read
+* `<KEY>` — The configuration key to read: remote_url, identity or vfs.sha256_xattr
+
+## `lore repository config set`
+
+Set a configuration value
+
+Only vfs.sha256_xattr can be set, to true or false, on a FUSE instance: whether its mount serves each file's SHA-256 as the user.sha256 extended attribute. A mount reads it when it is made, so a mounted instance serves the new value once the service mounts it again: stop the service with `lore service stop` from outside the instance, and the next command starts it and mounts the instance.
+
+**Usage:** `lore repository config set <KEY> <VALUE>`
+
+###### **Arguments:**
+
+* `<KEY>` — The configuration key to set: vfs.sha256_xattr
+* `<VALUE>` — The value to set: true or false
 
 ## `lore repository update-path`
 
@@ -1633,6 +1651,7 @@ Manage metadata of a given file or directory
 * `clear` — Clear metadata for a staged file
 * `get` — Get metadata from a file
 * `set` — Set metadata on for a staged file
+* `sha256` — Record the SHA-256 of committed files whose metadata lacks it
 
 ## `lore file metadata clear`
 
@@ -1673,6 +1692,18 @@ Set metadata on for a staged file
 ###### **Options:**
 
 * `--binary` — Indicator that values are paths to files
+
+## `lore file metadata sha256`
+
+Record the SHA-256 of committed files whose metadata lacks it.
+
+Each file under the paths whose metadata records no SHA-256 for its current content gets one, computed from the stored content rather than the working tree. Files changed locally, which their commit records, and links are skipped. The records are staged: commit and push them to share them. With `--dry-run`, reports what it would record.
+
+**Usage:** `lore file metadata sha256 [paths]...`
+
+###### **Arguments:**
+
+* `<paths>` — Files and directories to record under, the whole tree where none are given
 
 ## `lore file dependency`
 
@@ -2303,9 +2334,10 @@ are persisted so subsequent `lore stage` / `lore status` calls see an accurate p
 Clone a remote repository into the given path
 
 Cloning needs the remote, so `--offline` does not keep it from connecting: it prepares the new instance for working
-offline instead. With it, as with `--cache`, cloning into an instance that writes its files caches every file metadata
-block of the cloned revision, which staging and committing write to, so both work without the remote, and fails if it
-cannot. A bare or virtual instance writes no files and reads them from the remote when a command needs them.
+offline instead. Cloning into an instance that writes its files caches every file metadata block of the cloned revision
+and of the revisions its links pin, which staging and committing write to, so both work without the remote. With `--offline` or `--cache` it fails if it
+cannot; without, a block it could not cache is read from the remote when a command needs it, as a bare or virtual
+instance, which writes no files, reads them all.
 
 **Usage:** `lore clone [OPTIONS] <url> [path]`
 

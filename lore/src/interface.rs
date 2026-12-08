@@ -2499,6 +2499,72 @@ pub extern "C" fn lore_file_metadata_set_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreFileMetadataSha256Args = crate::file::LoreFileMetadataSha256Args;
+
+/// Record, in the file metadata of each file under the paths, or of every file where none are
+/// given, the SHA-256 of its content where none is recorded for its current content address. The
+/// digest is computed from the stored content, not the working tree. Files changed locally and
+/// links are skipped. The records are staged for the next commit; a dry run reads and writes
+/// nothing.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Metadata Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_metadata_sha256(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileMetadataSha256Args,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_metadata_sha256`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Metadata Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_metadata_sha256_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileMetadataSha256Args,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreFileResetArgs = crate::file::LoreFileResetArgs;
 
 /// Reset files to the state recorded in the current or target revision.
@@ -4398,10 +4464,11 @@ pub type LoreRepositoryCloneArgs = crate::repository::LoreRepositoryCloneArgs;
 /// Clone a remote repository to a local path.
 ///
 /// A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
-/// prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
-/// its files caches every file metadata block of the cloned revision, which staging and committing
-/// write to, so both work without the remote, and fails if it cannot. A bare or virtual clone writes
-/// no files and reads them from the remote when a call needs them.
+/// prepares the clone for working offline instead. A clone that writes its files caches every file
+/// metadata block of the cloned revision and of the revisions its links pin, which staging and
+/// committing write to, so both work without the remote. With `offline` or `cache` it fails if it cannot; without, a block it could
+/// not cache is read from the remote when a call needs it, as a bare or virtual clone, which
+/// writes no files, reads them all.
 ///
 /// # Events
 ///
@@ -8759,6 +8826,30 @@ pub extern "C" fn lore_repository_config_get(
 pub extern "C" fn lore_repository_config_get_async(
     globals: &LoreGlobalArgs,
     args: &LoreRepositoryConfigGetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreRepositoryConfigSetArgs = crate::repository::LoreRepositoryConfigSetArgs;
+
+/// Set a configuration value of the current repository by key. Only `vfs.sha256_xattr` can be set,
+/// to `true` or `false`, on a FUSE instance; its mount serves the new value once the service mounts
+/// it again, as it does when it starts. A dry run checks the value and writes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_config_set(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryConfigSetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_repository_config_set`.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_config_set_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryConfigSetArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);

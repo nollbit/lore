@@ -697,6 +697,29 @@ async fn repository_rename_survives_the_wire() {
     }
 }
 
+/// A SHA-256 backfill names the files to record under by text alone, so the service records under
+/// the paths the caller named only if they cross the wire unchanged.
+#[tokio::test]
+async fn file_metadata_sha256_survives_the_wire() {
+    let args = lore::file::LoreFileMetadataSha256Args {
+        paths: LoreArray::from_vec(vec![
+            LoreString::from_str("/work/instance/dir"),
+            LoreString::from_str("file.txt"),
+        ]),
+    };
+
+    match relayed(LoreCommand::FileMetadataSha256(args.clone())) {
+        LoreCommand::FileMetadataSha256(read_back) => {
+            assert_eq!(
+                read_back.paths.as_slice(),
+                args.paths.as_slice(),
+                "must carry the paths unchanged"
+            );
+        }
+        other => panic!("Unexpected command: {other:?}"),
+    }
+}
+
 /// An instance clone names its destination by text alone, so the service clones to the path the
 /// caller named only if that text crosses the wire unchanged.
 #[tokio::test]

@@ -7,6 +7,7 @@ use lore_fuse::abi::FallocateIn;
 use lore_fuse::abi::FlushIn;
 use lore_fuse::abi::ForgetOne;
 use lore_fuse::abi::FsyncIn;
+use lore_fuse::abi::GetxattrIn;
 use lore_fuse::abi::InHeader;
 use lore_fuse::abi::LinkIn;
 use lore_fuse::abi::MkdirIn;
@@ -384,6 +385,27 @@ fn rejects_symlink_target_of_path_max_bytes() {
 
     let error = decode(&buffer).expect_err("target needs PATH_MAX + 1 bytes with its NUL");
     assert!(matches!(error, DecodeError::BadName(_)));
+}
+
+#[test]
+fn decodes_getxattr_body_and_name() {
+    let body = GetxattrIn {
+        size: 32,
+        padding: 0,
+    };
+    let buffer = header_and_body(
+        Opcode::Getxattr as u32,
+        &name_body(&body, &[b"user.sha256"]),
+    );
+
+    let decoded = decode(&buffer).expect("valid getxattr request");
+    match decoded.request {
+        Request::Getxattr { body, name } => {
+            assert_eq!(body.size, 32);
+            assert_eq!(name, b"user.sha256");
+        }
+        other => panic!("expected Getxattr, got {other:?}"),
+    }
 }
 
 #[test]

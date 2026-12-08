@@ -7,6 +7,7 @@ import os
 import pytest
 from error_types import FileNotFound, ImproperArgumentsError
 from lore_ffi import OVERSIZED
+from lore_parsers import parse_status_json
 
 from lore import Lore
 
@@ -269,3 +270,21 @@ def test_file_metadata_set_past_the_size_limit_is_refused(
 
     assert code == OVERSIZED
     assert "key" not in repo.file_metadata_get(text_file, offline=True)
+
+
+@pytest.mark.smoke
+def test_status_reports_file_metadata_staged_alone(new_lore_repo):
+    """File metadata set on an unchanged, committed file shows in status as a staged change of
+    that file, in the text and JSON output, until a commit takes it."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("initial", {"a.txt": b"a\n", "b.txt": b"b\n"})
+    assert parse_status_json(repo.status(json=True)) == []
+
+    repo.file_metadata_set("a.txt", ["owner", "feature"])
+    [entry] = parse_status_json(repo.status(json=True))
+    assert entry["path"] == "a.txt"
+    assert entry["flagStaged"] is True and entry["flagMetadata"] is True
+    assert "a.txt (metadata)" in repo.status()
+
+    repo.commit("Owner")
+    assert parse_status_json(repo.status(json=True)) == []

@@ -1614,10 +1614,12 @@ work:
   without contacting the remote.
 - *A fragment cache.* Bytes for fragments that have been fetched at any point. Subsequent
   reads of those fragments do not hit the remote.
-- *File metadata blocks, after cloning for offline work.* An instance cloned with its files
-  written, given `--offline` or `--cache`, holds every file metadata block of its revision,
-  which staging and committing write to. Any other instance fetches a block the first time a
-  command needs it, so offline work right after cloning, such as committing, can need the
+- *File metadata blocks, after cloning.* An instance cloned with its files written holds every
+  file metadata block of its revision and of the revisions its links pin, which staging and
+  committing write to, as do a sync, a `lore link add` and a `lore layer add` for what they
+  materialize; given `--offline` or `--cache`, the clone fails where it cannot cache them. A
+  bare or virtual instance, or one whose clone could not cache a block, fetches it the first
+  time a command needs it, so offline work right after cloning, such as committing, can need the
   remote.
 
 What the client does *not* hold is the canonical answer to "what is the current latest of

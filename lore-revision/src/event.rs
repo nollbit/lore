@@ -169,6 +169,7 @@ use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
 use crate::metadata::clear::LoreMetadataClearFileEventData;
 use crate::metadata::clear::LoreMetadataClearRevisionEventData;
+use crate::metadata::sha256::LoreMetadataSha256EventData;
 use crate::notification::LoreNotificationBranchCreatedEventData;
 use crate::notification::LoreNotificationBranchDeletedEventData;
 use crate::notification::LoreNotificationBranchPushedEventData;
@@ -1400,6 +1401,8 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// What a backfill of the SHA-256 records of files found.
+    MetadataSha256(LoreMetadataSha256EventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.
