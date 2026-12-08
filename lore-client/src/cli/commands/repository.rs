@@ -253,7 +253,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "bytes")]
     max_size: Option<NonZeroU64>,
 
-    /// Serve each file's SHA-256 as the user.sha256 extended attribute of the new instance's mount, recording vfs.sha256_xattr in its config. Needs --vfs fuse
+    /// Serve each file's SHA-256 as the `user.sha256` extended attribute of the new instance's mount, recording `vfs.sha256_xattr` in its config. Needs `--vfs fuse`
     #[clap(long, action)]
     vfs_sha256_xattr: bool,
 }
@@ -494,7 +494,7 @@ pub enum RepositoryConfigCommands {
 
     /// Set a configuration value
     ///
-    /// Only vfs.sha256_xattr can be set, to true or false, on a FUSE instance: whether its mount
+    /// Only `vfs.sha256_xattr` can be set, to true or false, on a FUSE instance: whether its mount
     /// serves each file's SHA-256 as the user.sha256 extended attribute. A mount reads it when it
     /// is made, so a mounted instance serves the new value once the service mounts it again: stop
     /// the service with `lore service stop` from outside the instance, and the next command starts
@@ -504,13 +504,13 @@ pub enum RepositoryConfigCommands {
 
 #[derive(Args)]
 pub struct RepositoryConfigGetArgs {
-    /// The configuration key to read: remote_url, identity or vfs.sha256_xattr
+    /// The configuration key to read: `remote_url`, identity or `vfs.sha256_xattr`
     pub key: String,
 }
 
 #[derive(Args)]
 pub struct RepositoryConfigSetArgs {
-    /// The configuration key to set: vfs.sha256_xattr
+    /// The configuration key to set: `vfs.sha256_xattr`
     pub key: String,
     /// The value to set: true or false
     pub value: String,
