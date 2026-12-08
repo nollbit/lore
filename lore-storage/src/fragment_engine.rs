@@ -352,7 +352,7 @@ pub(crate) async fn write_fragmented_from_file(
 
 /// Hands `observe` `len` zero bytes.
 fn observe_zeros(observe: &mut ContentObserver<'_>, mut len: u64) {
-    const ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+    static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
     while len != 0 {
         let step = len.min(ZEROS.len() as u64) as usize;
         observe(&ZEROS[..step]);
