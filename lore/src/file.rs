@@ -508,10 +508,8 @@ pub struct LoreFileMetadataSha256Args {
 /// the file metadata records none for its current content address, as a commit records it for the
 /// content it writes. The digest is computed from the content stored under the file's address, not
 /// from the working tree. Files changed locally, which their commit records, and links are left as
-/// they are. The records are staged, for the next commit to carry; a commit of file metadata alone
-/// leaves the tree's root hash unchanged, so it needs the global `force` argument. With the
-/// global `dry_run` argument, nothing is read or written and the counts say what would be
-/// recorded.
+/// they are. The records are staged, for the next commit to carry. With the global `dry_run`
+/// argument, nothing is read or written and the counts say what would be recorded.
 ///
 /// # Events
 ///

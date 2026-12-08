@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! A backfill records, in the staged file metadata of each file whose metadata records no SHA-256
-//! for its content address, the SHA-256 of the stored content, for the next commit to carry. A
-//! commit holding file metadata changes alone leaves the tree's root hash as it was, so it is
-//! forced.
+//! for its content address, the SHA-256 of the stored content, for the next commit to carry.
 
 use std::sync::Arc;
 
@@ -71,23 +69,6 @@ async fn recorded(instance: &Instance, revision: Hash, path: &str) -> Option<Has
     metadata::sha256::recorded_for(&metadata, node.address.hash)
 }
 
-/// Commits what is staged with `--force`, as a change to file metadata alone needs, answering the
-/// revision.
-async fn commit_forced(instance: &Instance, message: &str) -> Hash {
-    let execution = Arc::new(ExecutionContext::new_client_with_user_id(
-        LoreGlobalArgs {
-            force: 1,
-            ..LoreGlobalArgs::default().set_offline()
-        },
-        EventDispatcher::no_dispatch(),
-        "operator@example.com".to_string(),
-    ));
-    LORE_CONTEXT
-        .scope(execution, commit(instance, message))
-        .await
-        .expect("The forced commit succeeds")
-}
-
 /// The revision the instance's staged anchor names, `None` where it names none.
 async fn staged(instance: &Instance) -> Option<Hash> {
     lore_revision::instance::load_staged_revision(&instance.repository)
@@ -125,7 +106,9 @@ async fn commit_without_records(instance: &Instance) -> Hash {
     )
     .await
     .expect("Failed to set the file metadata");
-    let revision = commit_forced(instance, "Without records").await;
+    let revision = commit(instance, "Without records")
+        .await
+        .expect("The commit succeeds");
     for path in TREE {
         assert_eq!(recorded(instance, revision, path).await, None, "{path}");
     }
@@ -182,14 +165,9 @@ async fn a_backfill_records_the_sha256_of_content_committed_without_one() {
             let before = commit_without_records(&instance).await;
 
             assert_eq!(backfill(&instance, &[]).await, counts(2, 0, 0));
-            assert!(
-                matches!(
-                    commit(&instance, "Backfill").await,
-                    Err(CommitError::NothingStaged(_))
-                ),
-                "file metadata is not part of the tree's root hash"
-            );
-            let after = commit_forced(&instance, "Backfill").await;
+            let after = commit(&instance, "Backfill")
+                .await
+                .expect("A commit of the records alone succeeds unforced");
 
             assert_ne!(before, after);
             for path in TREE {
@@ -226,7 +204,9 @@ async fn a_second_backfill_records_nothing() {
             commit_without_records(&instance).await;
             assert_eq!(backfill(&instance, &[]).await, counts(2, 0, 0));
             assert_eq!(backfill(&instance, &[]).await, counts(0, 2, 0));
-            commit_forced(&instance, "Backfill").await;
+            commit(&instance, "Backfill")
+                .await
+                .expect("The commit succeeds");
             let staged_before = staged(&instance).await;
             assert_eq!(backfill(&instance, &[]).await, counts(0, 2, 0));
             assert_eq!(
@@ -240,7 +220,7 @@ async fn a_second_backfill_records_nothing() {
 }
 
 /// A file changed and staged is skipped, and its commit records the SHA-256 of its new content
-/// beside the backfilled records, which a commit with other changes carries unforced.
+/// beside the backfilled records.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backfill_skips_locally_modified_files() {
     run(
@@ -284,7 +264,7 @@ async fn a_backfill_of_paths_records_only_under_them() {
             commit_without_records(&instance).await;
 
             assert_eq!(backfill(&instance, &["Dir"]).await, counts(1, 0, 0));
-            let revision = commit_forced(&instance, "Dir").await;
+            let revision = commit(&instance, "Dir").await.expect("The commit succeeds");
             assert_eq!(recorded(&instance, revision, "Top.txt").await, None);
             assert_eq!(
                 recorded(&instance, revision, "Dir/a.txt").await,
@@ -292,7 +272,7 @@ async fn a_backfill_of_paths_records_only_under_them() {
             );
 
             assert_eq!(backfill(&instance, &["Top.txt"]).await, counts(1, 0, 0));
-            let revision = commit_forced(&instance, "Top").await;
+            let revision = commit(&instance, "Top").await.expect("The commit succeeds");
             assert_eq!(
                 recorded(&instance, revision, "Top.txt").await,
                 Some(immutable::sha256(b"Top.txt"))
@@ -317,6 +297,13 @@ async fn a_dry_run_backfill_records_nothing() {
                 staged(&instance).await,
                 staged_before,
                 "a dry run stages nothing"
+            );
+            assert!(
+                matches!(
+                    commit(&instance, "Nothing").await,
+                    Err(CommitError::NothingStaged(_))
+                ),
+                "a dry run leaves nothing to commit"
             );
             assert_eq!(current(&instance).await, before);
             assert_eq!(backfill(&instance, &[]).await, counts(2, 0, 0));

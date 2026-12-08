@@ -74,9 +74,8 @@ fn in_clone(dir: &Path) -> LoreGlobalArgs {
     }
 }
 
-/// Content committed without a SHA-256 record, backfilled in a clone, committed with `--force`, as
-/// a change to file metadata alone needs, and pushed, holds the record on the server, bound to its
-/// content address.
+/// Content committed without a SHA-256 record, backfilled in a clone, committed and pushed, holds
+/// the record on the server, bound to its content address.
 #[tokio::test]
 async fn a_pushed_backfill_reaches_the_server() {
     let f = fixture().await;
@@ -122,10 +121,7 @@ async fn a_pushed_backfill_reaches_the_server() {
 
     events_of("committing", |callback| {
         lore::revision::commit(
-            LoreGlobalArgs {
-                force: 1,
-                ..in_clone(dir.path())
-            },
+            in_clone(dir.path()),
             LoreRevisionCommitArgs {
                 message: LoreString::from("Record SHA-256"),
                 ..Default::default()

@@ -175,6 +175,7 @@ use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
 use crate::nametable::NameTable;
+use crate::node::BLOCK_NODE_FILE_METADATA_COUNT;
 use crate::node::INVALID_BLOCK;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
@@ -3799,6 +3800,66 @@ impl State {
         }
 
         Box::pin(self.block_file_metadata_load(repository, block_index)).await
+    }
+
+    /// Whether each node of this State holds the same file metadata blob as the node at its index
+    /// in `other`, as each State was last stored. Blocks whose stored addresses agree are not
+    /// read, and a block one State has not stored holds no metadata.
+    pub(crate) async fn file_metadata_blobs_match(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+    ) -> Result<bool, StateError> {
+        let mine = self.tree(repository.clone()).await?;
+        let theirs = other.tree(repository.clone()).await?;
+        if mine.hash_file_metadata == theirs.hash_file_metadata {
+            return Ok(true);
+        }
+        let mine_addresses = self
+            .file_metadata_addresses(
+                repository,
+                mine.hash_file_metadata,
+                mine.block_count as usize,
+            )
+            .await?;
+        let theirs_addresses = other
+            .file_metadata_addresses(
+                repository,
+                theirs.hash_file_metadata,
+                theirs.block_count as usize,
+            )
+            .await?;
+        let mine_hashes = mine_addresses.as_type_slice::<Hash>();
+        let theirs_hashes = theirs_addresses.as_type_slice::<Hash>();
+        for block_index in 0..mine.block_count.max(theirs.block_count) as usize {
+            let stored = |hashes: &[Hash]| hashes.get(block_index).copied().unwrap_or_default();
+            if stored(mine_hashes) == stored(theirs_hashes) {
+                continue;
+            }
+            let load = async |state: &State, tree: &Tree| {
+                if block_index < tree.block_count as usize {
+                    state
+                        .block_file_metadata(repository.clone(), block_index)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            };
+            let mine_block = load(self, &mine).await?;
+            let theirs_block = load(other, &theirs).await?;
+            let blob = |block: &Option<Arc<NodeFileMetadataBlock>>, node_index: usize| {
+                block.as_ref().map_or_else(Hash::default, |block| {
+                    block.read().node(node_index).metadata
+                })
+            };
+            if (0..BLOCK_NODE_FILE_METADATA_COUNT)
+                .any(|node_index| blob(&mine_block, node_index) != blob(&theirs_block, node_index))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.

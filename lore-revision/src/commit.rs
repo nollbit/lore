@@ -2187,6 +2187,10 @@ async fn commit_staged_revision(
             && !link::link_registries_differ(repository.clone(), &state_current, &state_staged)
                 .await
                 .forward::<CommitError>("Failed to compare the link registries")?
+            && state_staged
+                .file_metadata_blobs_match(&repository, &state_current)
+                .await
+                .forward::<CommitError>("Failed to compare the file metadata")?
         {
             if !globals.force() {
                 lore_debug!(

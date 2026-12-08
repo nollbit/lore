@@ -1680,7 +1680,7 @@ Set metadata on for a staged file
 
 Record the SHA-256 of committed files whose metadata lacks it.
 
-Each file under the paths whose metadata records no SHA-256 for its current content gets one, computed from the stored content rather than the working tree. Files changed locally, which their commit records, and links are skipped. The records are staged. File metadata alone leaves the tree's hash unchanged, so commit them with `lore commit --force` unless other changes are staged, then push. With `--dry-run`, reports what it would record.
+Each file under the paths whose metadata records no SHA-256 for its current content gets one, computed from the stored content rather than the working tree. Files changed locally, which their commit records, and links are skipped. The records are staged: commit and push them to share them. With `--dry-run`, reports what it would record.
 
 **Usage:** `lore file metadata sha256 [paths]...`
 

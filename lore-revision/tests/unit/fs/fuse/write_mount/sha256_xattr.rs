@@ -225,37 +225,6 @@ async fn a_record_for_other_content_answers_enodata() {
         .await;
 }
 
-/// Commits what is staged through `context`, which holds `token`, with `--force`, as a change to
-/// file metadata alone needs; answers the stored revision.
-async fn commit_forced_in(
-    context: Arc<lore_revision::repository::RepositoryContext>,
-    token: &lore_revision::repository::RepositoryWriteToken,
-) -> Hash {
-    use lore_revision::interface::ExecutionContext;
-    use lore_revision::interface::LoreGlobalArgs;
-    use lore_revision::relay::EventDispatcher;
-
-    let execution = Arc::new(ExecutionContext::new_client_with_user_id(
-        LoreGlobalArgs {
-            force: 1,
-            ..Default::default()
-        },
-        EventDispatcher::no_dispatch(),
-        "test-user".to_string(),
-    ));
-    LORE_CONTEXT
-        .scope(
-            execution,
-            lore_revision::commit::commit_boxed(
-                context,
-                token,
-                lore_revision::commit::CommitOptions::new("commit file metadata".to_string()),
-            ),
-        )
-        .await
-        .expect("the forced commit succeeds")
-}
-
 /// Through an instance whose filesystem is the provider, a backfill records the SHA-256 of a file
 /// committed with a record for other content, and a provider over the commit after answers it.
 #[tokio::test(flavor = "multi_thread")]
@@ -282,7 +251,9 @@ async fn a_backfill_through_the_provider_is_answered_once_committed() {
         )
         .await
         .expect("set lore.sha256-of");
-    let forged = commit_forced_in(context, &token).await;
+    let forged = commit_staged_in(context, &token, false)
+        .await
+        .expect("commit the forged record");
 
     let fs = provider_at(&instance, forged).await;
     fs.set_sha256_xattr(true);
@@ -302,7 +273,9 @@ async fn a_backfill_through_the_provider_is_answered_once_committed() {
         .await
         .expect("the backfill succeeds");
     assert_eq!((counts.recorded, counts.present, counts.skipped), (1, 1, 0));
-    let backfilled = commit_forced_in(context, &token).await;
+    let backfilled = commit_staged_in(context, &token, false)
+        .await
+        .expect("commit the backfill");
     assert_ne!(backfilled, forged);
 
     LORE_CONTEXT

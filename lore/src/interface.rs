@@ -2504,8 +2504,8 @@ pub type LoreFileMetadataSha256Args = crate::file::LoreFileMetadataSha256Args;
 /// Record, in the file metadata of each file under the paths, or of every file where none are
 /// given, the SHA-256 of its content where none is recorded for its current content address. The
 /// digest is computed from the stored content, not the working tree. Files changed locally and
-/// links are skipped. The records are staged for the next commit, which needs `force` where
-/// nothing else is staged. A dry run reads and writes nothing.
+/// links are skipped. The records are staged for the next commit; a dry run reads and writes
+/// nothing.
 ///
 /// # Events
 ///

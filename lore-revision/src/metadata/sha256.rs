@@ -206,9 +206,8 @@ pub(crate) async fn carried(
 ///
 /// The digest is computed from the content the store holds under the file's address, fetched from
 /// the remote where the local store lacks it. Files changed locally, files without stored content
-/// and links are left as they are. The change is staged for the next commit, which leaves the
-/// tree's root hash as it was and so is refused as empty unless forced where nothing else is
-/// staged. In a dry run nothing is read or written. Sends [`event::LoreEvent::MetadataSha256`] with the counts it returns.
+/// and links are left as they are. The change is staged for the next commit; in a dry run nothing
+/// is read or written. Sends [`event::LoreEvent::MetadataSha256`] with the counts it returns.
 pub async fn backfill(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
