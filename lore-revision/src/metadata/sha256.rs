@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use lore_base::lore_debug;
 use lore_base::lore_drain_tasks;
 use lore_base::lore_limit_drain_tasks;
 use lore_base::lore_spawn;
@@ -105,6 +106,29 @@ pub(crate) async fn record(
     )
     .await
     .map(drop)
+}
+
+/// [`record`] for a commit, which records nothing and answers `false` where the metadata blob the
+/// node holds is not found, locally or on a remote in reach. The record the blob holds is then for
+/// other content, which readers do not trust, and a backfill records the new one.
+pub(crate) async fn record_committed(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node: NodeID,
+    address_hash: Hash,
+    digest: Hash,
+    tracker: Option<Arc<WriteTracker>>,
+) -> Result<bool, SetError> {
+    match record(repository, state, node, address_hash, digest, tracker).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_address_not_found() || err.is_payload_not_found() => {
+            lore_debug!(
+                "Not recording the SHA-256 of node {node}, its metadata is unreadable: {err}"
+            );
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// The SHA-256 the file metadata of node `node` of `state` records for content whose address has

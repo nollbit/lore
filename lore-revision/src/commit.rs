@@ -6432,7 +6432,7 @@ pub(crate) fn merged_past_the_view(
 
 /// Commits one file node, recording the modified time it read the file at, telling the operation
 /// what it stored ([`InstanceOperation::stored`]) and recording the SHA-256 of content it writes in
-/// the node's file metadata ([`metadata::sha256::record`]), digested as it is written. A file whose
+/// the node's file metadata ([`metadata::sha256::record_committed`]), digested as it is written. A file whose
 /// content is taken from the staged node ([`takes_staged_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under another
@@ -6543,7 +6543,7 @@ fn commit_file(
                     })?;
                     stats.file_read(size);
                     if !execution_context().globals().dry_run() {
-                        Box::pin(metadata::sha256::record(
+                        Box::pin(metadata::sha256::record_committed(
                             &repository,
                             &state,
                             node_id,

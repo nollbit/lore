@@ -325,3 +325,75 @@ async fn a_commit_records_the_sha256_without_reading_the_content_back() {
     )
     .await;
 }
+
+/// A commit whose file holds a metadata blob the store cannot find, as after a clone that cached
+/// no file metadata, commits the file and leaves its record for other content, which is not read
+/// as describing the new content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_over_an_unreadable_metadata_blob_records_nothing() {
+    run(
+        "a_commit_over_an_unreadable_metadata_blob_records_nothing",
+        &TREE,
+        |mut instance| async move {
+            let first = current(&instance).await;
+            let repository = instance.repository.clone();
+            let state = revision_state(&instance, first).await;
+            let node_id = state
+                .find_node_link(repository.clone(), "Top.txt")
+                .await
+                .expect("Failed to find the path")
+                .node;
+            let metadata_node = node_to_file_metadata(node_id);
+            let blob = state
+                .block_file_metadata(
+                    repository.clone(),
+                    NodeFileMetadataBlock::index(metadata_node),
+                )
+                .await
+                .expect("Failed to read the file metadata")
+                .read()
+                .node(NodeFileMetadata::index(metadata_node))
+                .metadata;
+            assert!(!blob.is_zero(), "the first commit recorded Top.txt");
+
+            let store = crate::state::HoldingStore::over(repository.immutable_store());
+            store.refuse(blob);
+            instance.repository = Arc::new(repository.with_immutable_store(store));
+
+            let second =
+                commit_edits(&instance, &[Edit::Write("Top.txt", "second")], "Second").await;
+            let state = revision_state(&instance, second).await;
+            let node_id = state
+                .find_node_link(instance.repository.clone(), "Top.txt")
+                .await
+                .expect("Failed to find the path")
+                .node;
+            let node = state
+                .node(instance.repository.clone(), node_id)
+                .await
+                .expect("Failed to read the node");
+            assert_eq!(node.size, 6, "the new content is committed");
+            let metadata_node = node_to_file_metadata(node_id);
+            let kept = state
+                .block_file_metadata(
+                    instance.repository.clone(),
+                    NodeFileMetadataBlock::index(metadata_node),
+                )
+                .await
+                .expect("Failed to read the file metadata")
+                .read()
+                .node(NodeFileMetadata::index(metadata_node))
+                .metadata;
+            assert_eq!(kept, blob, "the unreadable blob is left as it was");
+            let metadata = Metadata::deserialize(repository.clone(), blob)
+                .await
+                .expect("Failed to read the metadata blob");
+            assert_eq!(
+                metadata::sha256::recorded_for(&metadata, node.address.hash),
+                None,
+                "the record kept is not read as describing the new content"
+            );
+        },
+    )
+    .await;
+}
