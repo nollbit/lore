@@ -236,6 +236,15 @@ impl RepositoryConfig {
             .and_then(|vfs_config| vfs_config.base_time)
             .unwrap_or_else(util::time::timestamp)
     }
+
+    /// Whether a FUSE instance serves each file's SHA-256 as the `user.sha256` extended
+    /// attribute: the config's `vfs.sha256_xattr`, off where it holds none.
+    pub fn vfs_sha256_xattr(&self) -> bool {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs_config| vfs_config.sha256_xattr)
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
@@ -338,6 +347,11 @@ pub struct VfsConfig {
     pub vfs_type: VfsType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_time: Option<u64>,
+    /// Whether a FUSE instance serves each file's SHA-256 as the `user.sha256` extended
+    /// attribute. While off, the kernel answers every extended attribute request on the mount
+    /// without asking the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_xattr: Option<bool>,
 }
 
 /// Decides whether the automatic incremental background GC (evictor + compactor) is

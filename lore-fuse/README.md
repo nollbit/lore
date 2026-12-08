@@ -1123,6 +1123,7 @@ READ leaves them nothing of the caller's (`fetch_all`, `fragment_cache.rs`).
 | `InstanceOperation` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
 | A local file's descriptor that cannot be opened as the inode's own host file in 8 attempts | `EIO` (`descriptor`, `fs/fuse/write.rs`) |
 | GETXATTR of a name the provider does not serve | `ENODATA`, or `ENOSYS` from a provider without `getxattr` |
+| GETXATTR on a FUSE instance without `vfs.sha256_xattr` | `ENOSYS` (`getxattr`, `fs/fuse/filesystem.rs`) |
 | xattr writes and listing, copy_file_range, tmpfile, flush, fsyncdir, lseek, poll, bmap, statx, access, locks; fsync without `write/` | `ENOSYS`, which the kernel remembers per connection; it copies a `copy_file_range(2)` with splice and answers `EOPNOTSUPP` to xattr writes and `O_TMPFILE` |
 | `READLINK` of anything but a local symlink / `IOCTL` | `EINVAL` / `ENOTTY` |
 | `LINK` on a writable provider / renaming a tracked directory | `EPERM` / `EXDEV` |
@@ -1307,6 +1308,8 @@ in the code.
 | `DRAIN_WAIT` | constant (`fs/fuse/mount.rs`) | 2 s | Debug-build FORGET drain on plain unmount. |
 | `DRAIN_RESEND`, `DRAIN_SETTLE` | constants (`fs/fuse/mount.rs`) | 50 ms, 100 ms | The drain's interval between invalidations, and how long the table must count no lookups before it ends. |
 | `vfs.base_time` | instance config (`VfsConfig::base_time`, `lore-revision/src/repository.rs`) | time of cloning | Time a file served from the store reports until a time is recorded for its path. |
+| `vfs.sha256_xattr` | instance config (`VfsConfig::sha256_xattr`, `lore-revision/src/repository.rs`), read at mount time (`MountSettings`, `fs/fuse/mount.rs`) | off | `true` serves each store-served file's SHA-256 as the `user.sha256` extended attribute, 32 raw bytes, which Bazel reads with `--unix_digest_hash_attribute_name=user.sha256` instead of hashing the file. The digest is the one the file's metadata records for its content address (`lore.sha256`, `lore.sha256-of`; `metadata/sha256.rs`); a local file, one whose metadata records none for its address, and any other name answer `ENODATA`, so a reader hashes the file itself. Off, GETXATTR answers `ENOSYS` and the kernel asks no more for the connection. |
+| `SHA256_CACHE_ENTRIES` | constant (`fs/fuse/sha256_cache.rs`) | 65,536 | Digests `user.sha256` answered that a mount keeps, by content address hash, evicted by CLOCK. |
 | `LORE_IMMUTABLE_STORE_VERIFY_WRITE` | env (`LocalImmutableStore::new_claimed`, `lore-storage/src/local/immutable_store.rs`) | off | `1` or `true` verifies each local store write by read-back and rehash. |
 | `LORE_MAX_CONNECTIONS` | env of the service process, or `--max-connections` (`lore_globals_from_args`, `lore-client/src/cli/cli.rs`) | 1, at most 10 (`storage_connection_count`, `connect_impl`, `lore-transport/src/connection.rs`) | Storage connections the process opens; remote fetches spread over them. The first connection a process makes to a remote fixes the count for its lifetime. Throughput from a distant remote scales with the count ("Remote fetch throughput"). |
 | `LORE_FUSE_RECORD_DIR` | env, read at mount time (`RECORD_DIR_ENV`, `access_recorder.rs`; `mount_with`, `fs/fuse/mount.rs`) | unset | Each mount records first-access paths to `<dir>/<instance id>-<unix seconds>.txt`. See "Access recording" above. |

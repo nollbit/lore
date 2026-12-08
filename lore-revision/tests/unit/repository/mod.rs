@@ -42,6 +42,7 @@ fn vfs_config_base_time_is_optional_and_absent_by_default() {
     let config = VfsConfig {
         vfs_type: VfsType::Fuse,
         base_time: None,
+        sha256_xattr: None,
     };
     let json = serde_json::to_string(&config).expect("VfsConfig serializes");
     assert!(
@@ -59,6 +60,7 @@ fn repository_config_names_its_vfs_type() {
         vfs: Some(VfsConfig {
             vfs_type: VfsType::Fuse,
             base_time: None,
+            sha256_xattr: None,
         }),
         ..Default::default()
     };
@@ -170,6 +172,7 @@ fn a_virtual_vfs_without_a_shared_store_fails_to_validate() {
         let vfs = Some(VfsConfig {
             vfs_type,
             base_time: None,
+            sha256_xattr: None,
         });
         let without = RepositoryConfig {
             vfs: vfs.clone(),

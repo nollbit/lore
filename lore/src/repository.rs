@@ -104,6 +104,7 @@ impl LoreVfsType {
                 }
             },
             base_time: None,
+            sha256_xattr: None,
         }
     }
 }

@@ -45,6 +45,7 @@ use crate::fs::walk::CloneStats;
 use crate::instance::InstanceId;
 use crate::lore_debug;
 use crate::lore_warn;
+use crate::repository::RepositoryConfig;
 use crate::repository::RepositoryContext;
 use crate::repository::SharedRemote;
 use crate::state::State;
@@ -71,6 +72,26 @@ pub enum FuseMountError {
     MountsBusy,
 }
 
+/// What an instance's config sets for its mount.
+#[derive(Clone, Copy, Debug)]
+pub struct MountSettings {
+    /// The time a file served from the store reports until a time is recorded for its path.
+    pub base_time: u64,
+    /// Whether GETXATTR serves each store-served file's SHA-256
+    /// ([`FuseFilesystem::set_sha256_xattr`]).
+    pub sha256_xattr: bool,
+}
+
+impl MountSettings {
+    /// The settings `config` holds.
+    pub fn of(config: &RepositoryConfig) -> Self {
+        Self {
+            base_time: config.vfs_base_time(),
+            sha256_xattr: config.vfs_sha256_xattr(),
+        }
+    }
+}
+
 pub struct FuseMount {
     pub path: PathBuf,
     pub instance_id: InstanceId,
@@ -95,7 +116,11 @@ impl FuseMount {
         instance_id: InstanceId,
         base_time: u64,
     ) -> Result<Arc<Self>, FuseMountError> {
-        Self::mount_with(repository, state, path, instance_id, base_time, None).await
+        let settings = MountSettings {
+            base_time,
+            sha256_xattr: false,
+        };
+        Self::mount_with(repository, state, path, instance_id, settings, None).await
     }
 
     /// [`Self::mount`] read-write, over the local changes held in the instance's external
@@ -108,7 +133,7 @@ impl FuseMount {
         state: Arc<State>,
         path: &Path,
         instance_id: InstanceId,
-        base_time: u64,
+        settings: MountSettings,
         external: Arc<MountRecord>,
     ) -> Result<Arc<Self>, FuseMountError> {
         Self::mount_with(
@@ -116,7 +141,7 @@ impl FuseMount {
             state,
             path,
             instance_id,
-            base_time,
+            settings,
             Some((external, remote)),
         )
         .await
@@ -127,10 +152,10 @@ impl FuseMount {
         state: Arc<State>,
         path: &Path,
         instance_id: InstanceId,
-        base_time: u64,
+        settings: MountSettings,
         writable: Option<(Arc<MountRecord>, SharedRemote)>,
     ) -> Result<Arc<Self>, FuseMountError> {
-        let attr = AttrContext::for_mounting_user(MAX_READ, base_time);
+        let attr = AttrContext::for_mounting_user(MAX_READ, settings.base_time);
         let (filesystem, external) = match writable {
             Some((record, remote)) => (
                 FuseFilesystem::new_writable_over(
@@ -145,6 +170,7 @@ impl FuseMount {
             None => (FuseFilesystem::new(repository, state, attr).await, None),
         };
         let filesystem = filesystem.forward_any::<FuseMountError>("building the FUSE provider")?;
+        filesystem.set_sha256_xattr(settings.sha256_xattr);
         if let Some(recorder) = AccessRecorder::from_env(&instance_id.text_encoding()) {
             filesystem.start_access_recording(recorder);
         }
@@ -414,10 +440,18 @@ impl FuseMount {
             self.filesystem.served().state.clone(),
             path,
             self.instance_id,
-            self.filesystem.base_time(),
+            self.settings(),
             self.writable(),
         )
         .await
+    }
+
+    /// The settings this mount was made with, which mounting the instance again keeps.
+    fn settings(&self) -> MountSettings {
+        MountSettings {
+            base_time: self.filesystem.base_time(),
+            sha256_xattr: self.filesystem.sha256_xattr(),
+        }
     }
 
     /// The external directory of a read-write mount, with the remote it reaches, which mounting
@@ -444,7 +478,7 @@ impl FuseMount {
             served.state.clone(),
             &self.path,
             self.instance_id,
-            self.filesystem.base_time(),
+            self.settings(),
             self.writable(),
         )
         .await

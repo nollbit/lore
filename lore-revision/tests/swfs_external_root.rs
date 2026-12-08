@@ -64,6 +64,7 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
                 vfs: Some(VfsConfig {
                     vfs_type: VfsType::Swfs,
                     base_time: None,
+                    sha256_xattr: None,
                 }),
                 ..Default::default()
             };

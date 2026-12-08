@@ -57,6 +57,7 @@ use crate::fs::fuse::holding_store;
 use crate::fs::fuse::staged_state;
 
 mod needs_fuse;
+mod sha256_xattr;
 
 const MAX_READ: u32 = 1 << 20;
 const BASE_TIME: u64 = 1_700_000_000_000;
@@ -260,6 +261,16 @@ impl Instance {
     /// Mounts a fresh provider over `state` with the instance's local changes, as the service
     /// remounts an instance standing on that revision.
     async fn mount_at(&self, state: Arc<lore_revision::state::State>) -> Mounted {
+        self.mount_serving(state, false).await
+    }
+
+    /// [`Self::mount_at`], serving each store-served file's SHA-256 as `user.sha256` where
+    /// `sha256_xattr`.
+    async fn mount_serving(
+        &self,
+        state: Arc<lore_revision::state::State>,
+        sha256_xattr: bool,
+    ) -> Mounted {
         let fs = LORE_CONTEXT
             .scope(
                 fuse_fixture::setup_test_execution(),
@@ -272,6 +283,7 @@ impl Instance {
             )
             .await
             .expect("writable provider");
+        fs.set_sha256_xattr(sha256_xattr);
         let dir = TempDir::new("lore-fuse-write-mount-");
         let options = MountOptions {
             fsname: "lore:write-mount".to_string(),
