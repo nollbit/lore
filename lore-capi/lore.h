@@ -2385,6 +2385,8 @@ typedef struct lore_repository_status_file_event_data_t {
   uint8_t flag_dirty;
   // Previous path of the file when it was moved or copied. Empty otherwise.
   struct lore_string_t from_path;
+  // Non-zero when only the file's metadata is staged: its content and path are unchanged.
+  uint8_t flag_metadata;
 } lore_repository_status_file_event_data_t;
 
 // Counts of directories and files in the repository tree.
@@ -5664,6 +5666,10 @@ typedef struct lore_repository_clone_args_t {
   // in its `shared_store.toml`, and where `no_tracking`, or the `in_memory` of
   // `lore_global_args_t`, is set
   uint64_t max_size;
+  // Serve each file's SHA-256 as the `user.sha256` extended attribute of the new instance's
+  // mount, recording `vfs.sha256_xattr` in its config. Only a FUSE instance serves it: set with
+  // any other `vfs`, the clone fails with `InvalidArguments`.
+  uint8_t vfs_sha256_xattr;
 } lore_repository_clone_args_t;
 
 // Arguments for retrieving metadata about a remote repository.
@@ -6926,9 +6932,17 @@ typedef struct lore_repository_update_path_args_t {
 
 // Arguments for reading a value from the repository config.
 typedef struct lore_repository_config_get_args_t {
-  // Config key to read (`remote_url` or `identity`)
+  // Config key to read (`remote_url`, `identity` or `vfs.sha256_xattr`)
   struct lore_string_t key;
 } lore_repository_config_get_args_t;
+
+// Arguments for setting a value in the repository config.
+typedef struct lore_repository_config_set_args_t {
+  // Config key to set; only `vfs.sha256_xattr` can be set
+  struct lore_string_t key;
+  // Value to set, as text: `true` or `false` for `vfs.sha256_xattr`
+  struct lore_string_t value;
+} lore_repository_config_set_args_t;
 
 // Arguments for `lore_revision_tree_load`.
 typedef struct lore_revision_tree_load_args_t {
@@ -14333,6 +14347,18 @@ int32_t lore_repository_config_get(const struct lore_global_args_t *globals,
 // Asynchronous version of `lore_repository_config_get`.
 void lore_repository_config_get_async(const struct lore_global_args_t *globals,
                                       const struct lore_repository_config_get_args_t *args,
+                                      struct lore_event_callback_config_t callback);
+
+// Set a configuration value of the current repository by key. Only `vfs.sha256_xattr` can be set,
+// to `true` or `false`, on a FUSE instance; its mount serves the new value once the service mounts
+// it again, as it does when it starts. A dry run checks the value and writes nothing.
+int32_t lore_repository_config_set(const struct lore_global_args_t *globals,
+                                   const struct lore_repository_config_set_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_config_set`.
+void lore_repository_config_set_async(const struct lore_global_args_t *globals,
+                                      const struct lore_repository_config_set_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Open a memory-based revision tree handle on the given

@@ -41,6 +41,7 @@ mod merge_local_work;
 mod merge_modes;
 mod merge_moves;
 mod metadata_only_commit;
+mod metadata_only_status;
 mod mode_flags;
 mod moved_out;
 mod remote_comparison;

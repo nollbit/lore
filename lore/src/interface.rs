@@ -8831,6 +8831,30 @@ pub extern "C" fn lore_repository_config_get_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreRepositoryConfigSetArgs = crate::repository::LoreRepositoryConfigSetArgs;
+
+/// Set a configuration value of the current repository by key. Only `vfs.sha256_xattr` can be set,
+/// to `true` or `false`, on a FUSE instance; its mount serves the new value once the service mounts
+/// it again, as it does when it starts. A dry run checks the value and writes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_config_set(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryConfigSetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_repository_config_set`.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_config_set_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryConfigSetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreRevisionTreeLoadArgs = crate::revision_tree::load::LoreRevisionTreeLoadArgs;
 
 /// Open a memory-based revision tree handle on the given

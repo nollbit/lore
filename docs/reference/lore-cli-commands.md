@@ -50,6 +50,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository instance clone`↴](#lore-repository-instance-clone)
 * [`lore repository config`↴](#lore-repository-config)
 * [`lore repository config get`↴](#lore-repository-config-get)
+* [`lore repository config set`↴](#lore-repository-config-set)
 * [`lore repository update-path`↴](#lore-repository-update-path)
 * [`lore branch`↴](#lore-branch)
 * [`lore branch list`↴](#lore-branch-list)
@@ -295,7 +296,7 @@ Repository commands
 * `store` — Access the repository data store
 * `metadata` — Repository metadata operations
 * `instance` — Instance management
-* `config` — Read a configuration value
+* `config` — Read or set a configuration value
 * `update-path` — Update the stored path for this instance
 
 ## `lore repository status`
@@ -449,6 +450,7 @@ instance, which writes no files, reads them all.
 
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+* `--vfs-sha256-xattr` — Serve each file's SHA-256 as the user.sha256 extended attribute of the new instance's mount, recording vfs.sha256_xattr in its config. Needs --vfs fuse
 
 ## `lore repository delete`
 
@@ -686,13 +688,14 @@ cloning lists one of its directories
 
 ## `lore repository config`
 
-Read a configuration value
+Read or set a configuration value
 
 **Usage:** `lore repository config <COMMAND>`
 
 ###### **Subcommands:**
 
 * `get` — Get a configuration value
+* `set` — Set a configuration value
 
 ## `lore repository config get`
 
@@ -702,7 +705,20 @@ Get a configuration value
 
 ###### **Arguments:**
 
-* `<KEY>` — The configuration key to read
+* `<KEY>` — The configuration key to read: remote_url, identity or vfs.sha256_xattr
+
+## `lore repository config set`
+
+Set a configuration value
+
+Only vfs.sha256_xattr can be set, to true or false, on a FUSE instance: whether its mount serves each file's SHA-256 as the user.sha256 extended attribute. A mount reads it when it is made, so a mounted instance serves the new value once the service mounts it again: stop the service with `lore service stop` from outside the instance, and the next command starts it and mounts the instance.
+
+**Usage:** `lore repository config set <KEY> <VALUE>`
+
+###### **Arguments:**
+
+* `<KEY>` — The configuration key to set: vfs.sha256_xattr
+* `<VALUE>` — The value to set: true or false
 
 ## `lore repository update-path`
 

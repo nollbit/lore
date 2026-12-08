@@ -27,7 +27,7 @@ use super::instance::stage;
 const TREE: [&str; 2] = ["Top.txt", "Dir/a.txt"];
 
 /// Stages `owner` = `value` in the file metadata of `path`.
-async fn set_owner(instance: &Instance, path: &str, value: &str) {
+pub(super) async fn set_owner(instance: &Instance, path: &str, value: &str) {
     metadata::set::set_file(
         instance.repository.clone(),
         &instance.write_token,

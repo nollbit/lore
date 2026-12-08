@@ -202,4 +202,5 @@ pub enum LoreCommand {
     ScopeRename(crate::scope::LoreScopeRenameArgs),
     ScopeArchive(crate::scope::LoreScopeArchiveArgs),
     FileMetadataSha256(crate::file::LoreFileMetadataSha256Args),
+    RepositoryConfigSet(crate::repository::LoreRepositoryConfigSetArgs),
 }

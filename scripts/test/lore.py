@@ -2314,6 +2314,7 @@ class Lore:
         no_tracking: bool = False,
         max_capacity: int | None = None,
         max_size: int | None = None,
+        vfs_sha256_xattr: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         asked_vfs = vfs
@@ -2366,7 +2367,8 @@ class Lore:
             )
             + (["--no-tracking"] if no_tracking else [])
             + (["--max-capacity", str(max_capacity)] if max_capacity else [])
-            + (["--max-size", str(max_size)] if max_size else []),
+            + (["--max-size", str(max_size)] if max_size else [])
+            + (["--vfs-sha256-xattr"] if vfs_sha256_xattr else []),
             **kwargs,
         )
         new_repo = Lore(

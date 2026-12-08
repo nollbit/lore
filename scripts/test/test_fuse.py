@@ -4,11 +4,13 @@
 that starts the service, a service stop that meets a busy mount, a forced stop after a
 replacement service remounted, two service starts racing one that is mounting, the
 relayed staged-link and latest-list listings, a listing of the shared stores outside the
-service, an interactive commit through the mount, and a diff after a sync."""
+service, an interactive commit through the mount, a diff after a sync, and the SHA-256
+attribute a clone or `lore repository config set` turns on."""
 
 import contextlib
 import errno
 import glob
+import hashlib
 import os
 import platform
 import re
@@ -21,7 +23,7 @@ from time import monotonic, sleep
 
 import pytest
 from error_types import MountsBusyError, RepositoryAlreadyExistsError, RevisionNotFound
-from lore_parsers import parse_status_json
+from lore_parsers import parse_jsonl, parse_status_json
 from service_util import (
     LORE_NO_SERVICE_MESSAGE,
     LORE_SERVICE_CLAIM_REFUSED_MESSAGE,
@@ -97,8 +99,8 @@ def fuse_mounts(background_lore_service, lore_executable_path, global_dir_name):
     assert not left, f"FUSE mounts left behind: {left}"
 
 
-def fuse_clone(repo: Lore, fuse_mounts: list[str]) -> Lore:
-    clone = repo.clone(vfs="fuse", use_shared_store=True)
+def fuse_clone(repo: Lore, fuse_mounts: list[str], **options) -> Lore:
+    clone = repo.clone(vfs="fuse", use_shared_store=True, **options)
     fuse_mounts.append(clone.path)
     assert is_mounted(clone.path), "the FUSE clone is mounted"
     return clone
@@ -1507,3 +1509,64 @@ def test_link_update_and_remove_on_a_fuse_instance_commit_and_push(
     fuse.push()
     check.sync()
     assert check.read_files() == {"README.txt": "baseline\n"}
+
+
+def sha256_xattr(path: str) -> bytes | int:
+    """The `user.sha256` attribute of `path`, or the errno reading it fails with."""
+    try:
+        return os.getxattr(path, "user.sha256")
+    except OSError as error:
+        return error.errno
+
+
+def config_value(repo: Lore, key: str) -> str:
+    output = repo.run(["repository", "config", "get", key], json=True)
+    [event] = parse_jsonl(output, "repositoryConfigGet")
+    return event["value"]
+
+
+@pytest.mark.smoke
+def test_a_clone_asked_for_the_sha256_attribute_serves_it_from_its_first_mount(
+    new_lore_repo, fuse_mounts
+):
+    """`--vfs-sha256-xattr` records `vfs.sha256_xattr` in the new instance's config, so the mount
+    the clone makes answers `user.sha256` with each committed file's digest."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    files = {
+        "readme.txt": b"hello\n",
+        "empty.txt": b"",
+        "dir/big.bin": os.urandom(3_000_000),
+    }
+    repo.write_commit_push("initial", files)
+
+    fuse = fuse_clone(repo, fuse_mounts, vfs_sha256_xattr=True)
+    assert config_value(fuse, "vfs.sha256_xattr") == "true"
+    for name, content in files.items():
+        assert (
+            sha256_xattr(os.path.join(fuse.path, name))
+            == hashlib.sha256(content).digest()
+        )
+
+
+@pytest.mark.smoke
+def test_setting_the_sha256_attribute_on_a_fuse_instance_serves_it_once_mounted_again(
+    new_lore_repo, fuse_mounts, lore_service_runner
+):
+    """`lore repository config set vfs.sha256_xattr true` reads back through `config get`, and the
+    mount the replacement service makes answers `user.sha256`, which the first mount did not."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    content = b"tracked\n"
+    repo.write_commit_push("initial", {"readme.txt": content})
+    fuse = fuse_clone(repo, fuse_mounts)
+    readme = os.path.join(fuse.path, "readme.txt")
+    assert config_value(fuse, "vfs.sha256_xattr") == "false"
+    assert sha256_xattr(readme) == errno.EOPNOTSUPP
+
+    fuse.run(["repository", "config", "set", "vfs.sha256_xattr", "true"])
+    assert config_value(fuse, "vfs.sha256_xattr") == "true"
+
+    killed = lore_service_runner.service_processes[None]
+    killed.kill()
+    killed.wait()
+    repo.status()
+    assert sha256_xattr(readme) == hashlib.sha256(content).digest()

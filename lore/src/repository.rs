@@ -174,6 +174,10 @@ pub struct LoreRepositoryCloneArgs {
     /// in its `shared_store.toml`, and where `no_tracking`, or the `in_memory` of
     /// `lore_global_args_t`, is set
     pub max_size: u64,
+    /// Serve each file's SHA-256 as the `user.sha256` extended attribute of the new instance's
+    /// mount, recording `vfs.sha256_xattr` in its config. Only a FUSE instance serves it: set with
+    /// any other `vfs`, the clone fails with `InvalidArguments`.
+    pub vfs_sha256_xattr: u8,
 }
 
 /// Clones a remote repository to the local path specified in the global arguments.
@@ -295,7 +299,10 @@ async fn clone_impl(
     let global_config = GlobalConfig::load()
         .await
         .forward::<CloneError>("Couldn't load global config")?;
-    let vfs_options = args.vfs.to_config();
+    let mut vfs_options = args.vfs.to_config();
+    if args.vfs_sha256_xattr != 0 {
+        vfs_options.set_sha256_xattr(true)?;
+    }
     let shared_store_options = SharedStoreToUseConfig::from_api_args(
         &global_config,
         args.use_shared_store.for_vfs(vfs_options.vfs_type)?,
@@ -1787,7 +1794,7 @@ async fn instance_clone_local(
 )]
 #[handler(config_get_local)]
 pub struct LoreRepositoryConfigGetArgs {
-    /// Config key to read (`remote_url` or `identity`)
+    /// Config key to read (`remote_url`, `identity` or `vfs.sha256_xattr`)
     pub key: LoreString,
 }
 
@@ -1823,15 +1830,12 @@ fn config_get_local(
                     str::from_utf8(&config_bytes).internal("Failed to load config file")?;
                 let config: lore_revision::repository::RepositoryConfig =
                     toml::de::from_str(config_str).internal("Failed to load config file")?;
-                let value = match key.as_str() {
-                    "remote_url" => config.remote_url.unwrap_or_default(),
-                    "identity" => config.identity.unwrap_or_default(),
-                    _ => {
-                        return Err(lore_revision::repository::RepositoryError::internal(
-                            "Invalid repository path",
-                        ));
-                    }
-                };
+                let value =
+                    config
+                        .value(&key)
+                        .ok_or_else(|| lore_base::error::InvalidArguments {
+                            reason: format!("'{key}' is not a config key"),
+                        })?;
                 lore_revision::event::LoreEvent::RepositoryConfigGet(
                     lore_revision::repository::LoreRepositoryConfigGetEventData {
                         key: LoreString::from(key.as_str()),
@@ -1839,8 +1843,67 @@ fn config_get_local(
                     },
                 )
                 .send();
-                Ok(())
+                Ok::<(), RepositoryError>(())
             }
+        },
+    )
+}
+
+/// Arguments for setting a value in the repository config.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(config_set_local)]
+pub struct LoreRepositoryConfigSetArgs {
+    /// Config key to set; only `vfs.sha256_xattr` can be set
+    pub key: LoreString,
+    /// Value to set, as text: `true` or `false` for `vfs.sha256_xattr`
+    pub value: LoreString,
+}
+
+/// Sets a value in the instance's repository config. Only `vfs.sha256_xattr` can be set, on a FUSE
+/// instance, and a mount reads it when it is made: the instance's mount serves the new value once
+/// the service mounts it again, as it does when it starts. With the global `dry_run` argument, the
+/// value is checked and nothing is written.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+pub fn config_set(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryConfigSetArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, config_set_local)
+}
+
+fn config_set_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryConfigSetArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_no_store(
+        globals,
+        callback,
+        args,
+        config_set,
+        move |repository, args| async move {
+            let dot_dir = repository.dot_dir_path()?;
+            let mut config = repository::load_repository_config_from_dot_dir(dot_dir)?;
+            config.set_value(args.key.as_str(), args.value.as_str())?;
+            if execution_context().globals().dry_run() {
+                return Ok(());
+            }
+            repository::save_repository_config_to_dot_dir(dot_dir, &config).await
         },
     )
 }
