@@ -45,6 +45,7 @@ mod moved_out;
 mod remote_comparison;
 mod replaced_mounts;
 mod resolve;
+mod sha256_backfill;
 mod sha256_record;
 mod stale_directory;
 mod sync;

@@ -328,19 +328,7 @@ pub async fn set_file(
         .into());
     }
 
-    let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
-        .await
-        .forward::<SetError>("Failed to deserialize current revision anchor")?;
-    let staged_revision = crate::instance::load_staged_revision(&repository)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(current_revision);
-
-    let state =
-        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
-            .await
-            .forward_any::<SetError>("Failed to deserialize state")?;
+    let (state, current_revision) = load_staged(&repository).await?;
 
     let addresses = binary_payload_addresses(&repository, values, formats).await?;
 
@@ -400,7 +388,37 @@ pub async fn set_file(
 
     dispatched.and(lore_drain_tasks!(tasks, SetError::internal("task failed")))?;
 
-    // Serialize the new current state
+    store_staged(&repository, token, &state, current_revision).await
+}
+
+/// The staged state of the instance of `repository`, and the revision its current anchor names.
+pub(crate) async fn load_staged(
+    repository: &Arc<RepositoryContext>,
+) -> Result<(Arc<State>, Hash), SetError> {
+    let (current_revision, _current_branch) = crate::instance::load_current_anchor(repository)
+        .await
+        .forward::<SetError>("Failed to deserialize current revision anchor")?;
+    let staged_revision = crate::instance::load_staged_revision(repository)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(current_revision);
+
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward_any::<SetError>("Failed to deserialize state")?;
+    Ok((state, current_revision))
+}
+
+/// Stores `state`, staged on `current_revision`, as the instance's staged revision where it holds
+/// changes, and nothing otherwise.
+pub(crate) async fn store_staged(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state: &Arc<State>,
+    current_revision: Hash,
+) -> Result<(), SetError> {
     if state.is_dirty() {
         state.reparent_onto(current_revision);
 
@@ -409,7 +427,7 @@ pub async fn set_file(
             .await
             .forward_any::<SetError>("Failed to serialize revision state")?;
 
-        crate::instance::store_staged_anchor(&repository, signature)
+        crate::instance::store_staged_anchor(repository, signature)
             .await
             .forward::<SetError>("Failed to serialize staged revision anchor")?;
     }

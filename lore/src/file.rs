@@ -492,6 +492,76 @@ async fn metadata_set_impl(
     .await
 }
 
+/// Arguments for recording the SHA-256 of files whose file metadata records none for their
+/// content.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(metadata_sha256_local)]
+pub struct LoreFileMetadataSha256Args {
+    /// Files and directories to record under; empty for the whole tree
+    pub paths: LoreArray<LoreString>,
+}
+
+/// Records, in the file metadata of each file under the paths, the SHA-256 of its content where
+/// the file metadata records none for its current content address, as a commit records it for the
+/// content it writes. The digest is computed from the content stored under the file's address, not
+/// from the working tree. Files changed locally, which their commit records, and links are left as
+/// they are. The records are staged, for the next commit to carry; a commit of file metadata alone
+/// leaves the tree's root hash unchanged, so it needs the global `force` argument. With the
+/// global `dry_run` argument, nothing is read or written and the counts say what would be
+/// recorded.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Metadata Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::MetadataSha256`](crate::interface::LoreEvent::MetadataSha256) | Emitted once, with the files recorded, already recorded and skipped |
+pub fn metadata_sha256(
+    globals: LoreGlobalArgs,
+    args: LoreFileMetadataSha256Args,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_sha256_local)
+}
+
+fn metadata_sha256_local(
+    globals: LoreGlobalArgs,
+    args: LoreFileMetadataSha256Args,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_write(
+        globals,
+        callback,
+        args,
+        metadata_sha256,
+        |repository, token, args| async move {
+            let paths: Vec<&str> = args
+                .paths
+                .as_slice()
+                .iter()
+                .map(LoreString::as_str)
+                .collect();
+            metadata::sha256::backfill(repository, &token, &paths)
+                .await
+                .map(drop)
+        },
+    )
+}
+
 /// Arguments for staging one or more files for the next commit.
 #[repr(C)]
 #[derive(

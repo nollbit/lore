@@ -2499,6 +2499,72 @@ pub extern "C" fn lore_file_metadata_set_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreFileMetadataSha256Args = crate::file::LoreFileMetadataSha256Args;
+
+/// Record, in the file metadata of each file under the paths, or of every file where none are
+/// given, the SHA-256 of its content where none is recorded for its current content address. The
+/// digest is computed from the stored content, not the working tree. Files changed locally and
+/// links are skipped. The records are staged for the next commit, which needs `force` where
+/// nothing else is staged. A dry run reads and writes nothing.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Metadata Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_metadata_sha256(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileMetadataSha256Args,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_metadata_sha256`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Metadata Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_metadata_sha256_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileMetadataSha256Args,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreFileResetArgs = crate::file::LoreFileResetArgs;
 
 /// Reset files to the state recorded in the current or target revision.

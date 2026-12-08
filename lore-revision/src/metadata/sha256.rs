@@ -8,9 +8,16 @@
 //! other content, as a merge copying file metadata does, is never read as describing it.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
+use lore_base::lore_drain_tasks;
+use lore_base::lore_limit_drain_tasks;
+use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::write_tracker::WriteTracker;
+use serde::Serialize;
+use tokio::task::JoinSet;
 use zerocopy::IntoBytes;
 
 use super::Metadata;
@@ -18,16 +25,44 @@ use super::MetadataType;
 use super::SHA256;
 use super::SHA256_OF;
 use super::set::SetError;
+use super::set::load_staged;
 use super::set::set_node_entries;
+use super::set::store_staged;
+use crate::event;
 use crate::immutable;
 use crate::lore::Address;
 use crate::lore::Hash;
+use crate::lore::execution_context;
 use crate::node;
+use crate::node::Node;
+use crate::node::NodeExtFlags;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeID;
+use crate::node::ROOT_NODE;
+use crate::node::SiblingCycleGuard;
 use crate::repository::RepositoryContext;
+use crate::repository::RepositoryWriteToken;
 use crate::state::State;
+
+/// Most files [`backfill`] hashes at once.
+const BACKFILL_TASKS: usize = 64;
+
+/// Data for the event reporting what a backfill of SHA-256 records found.
+#[repr(C)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreMetadataSha256EventData {
+    /// Files whose SHA-256 was recorded, or in a dry run would be.
+    pub recorded: u64,
+    /// Files whose file metadata already records the SHA-256 of their content.
+    pub present: u64,
+    /// Files left without a record: those changed locally, which a commit records, and those
+    /// without stored content. Links count here too, and are not entered.
+    pub skipped: u64,
+}
 
 /// The SHA-256 `metadata` records for content whose address has the hash `address_hash`, and
 /// `None` where it records none, or one computed from other content.
@@ -163,4 +198,146 @@ pub(crate) async fn carried(
         .serialize(repository.clone())
         .await
         .forward::<SetError>("Failed to write metadata")
+}
+
+/// Records, in the staged file metadata of every file under `paths`, the SHA-256 of its content
+/// where none is recorded for its content address, as a commit records it for content it writes.
+/// Every file of the tree where `paths` is empty.
+///
+/// The digest is computed from the content the store holds under the file's address, fetched from
+/// the remote where the local store lacks it. Files changed locally, files without stored content
+/// and links are left as they are. The change is staged for the next commit, which leaves the
+/// tree's root hash as it was and so is refused as empty unless forced where nothing else is
+/// staged. In a dry run nothing is read or written. Sends [`event::LoreEvent::MetadataSha256`] with the counts it returns.
+pub async fn backfill(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: &[&str],
+) -> Result<LoreMetadataSha256EventData, SetError> {
+    let dry_run = execution_context().globals().dry_run();
+    let (state, current_revision) = load_staged(&repository).await?;
+
+    let mut pending = Vec::with_capacity(paths.len().max(1));
+    if paths.is_empty() {
+        pending.push(ROOT_NODE);
+    }
+    for path in paths {
+        pending.push(
+            super::file_node_outside_links(&state, &repository, path)
+                .await
+                .forward_any::<SetError>("finding the path's node")?,
+        );
+    }
+
+    let counts = Arc::new(BackfillCounts::default());
+    let mut tasks = JoinSet::new();
+    let mut dispatched = Ok(());
+    while let Some(node_id) = pending.pop() {
+        let node = state
+            .node(repository.clone(), node_id)
+            .await
+            .forward_any::<SetError>("reading a node")?;
+        if node.is_discarded() {
+            continue;
+        }
+        if node.is_link() {
+            counts.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if node.is_directory() {
+            push_children(&repository, &state, node_id, &node, &mut pending).await?;
+            continue;
+        }
+        if node.has_any_change_flags()
+            || node.ext_flags().contains(NodeExtFlags::LocalContent)
+            || node.address.is_zero()
+        {
+            counts.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let repository = repository.clone();
+        let state = state.clone();
+        let counts = counts.clone();
+        lore_spawn!(tasks, {
+            async move { backfill_file(&repository, &state, node_id, &node, dry_run, &counts).await }
+        });
+        dispatched =
+            lore_limit_drain_tasks!(tasks, BACKFILL_TASKS, SetError::internal("task failed"));
+        if dispatched.is_err() {
+            break;
+        }
+    }
+    dispatched.and(lore_drain_tasks!(tasks, SetError::internal("task failed")))?;
+
+    if !dry_run {
+        store_staged(&repository, token, &state, current_revision).await?;
+    }
+
+    let counts = LoreMetadataSha256EventData {
+        recorded: counts.recorded.load(Ordering::Relaxed),
+        present: counts.present.load(Ordering::Relaxed),
+        skipped: counts.skipped.load(Ordering::Relaxed),
+    };
+    event::LoreEvent::MetadataSha256(counts.clone()).send();
+    Ok(counts)
+}
+
+#[derive(Default)]
+struct BackfillCounts {
+    recorded: AtomicU64,
+    present: AtomicU64,
+    skipped: AtomicU64,
+}
+
+/// Pushes each child of directory `node`, node `node_id` of `state`, onto `pending`.
+async fn push_children(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node_id: NodeID,
+    node: &Node,
+    pending: &mut Vec<NodeID>,
+) -> Result<(), SetError> {
+    let mut cycle = SiblingCycleGuard::new(node_id);
+    let mut child = node.child();
+    while let Some(child_id) = child {
+        let child_node = state
+            .node(repository.clone(), child_id)
+            .await
+            .forward_any::<SetError>("reading a node")?;
+        child_node
+            .walk_step(child_id, node_id, &mut cycle)
+            .forward_any::<SetError>("walking the tree")?;
+        pending.push(child_id);
+        child = child_node.sibling();
+    }
+    Ok(())
+}
+
+/// Records the SHA-256 of the stored content of file `node`, node `node_id` of `state`, where its
+/// file metadata records none for its address, and counts which it was.
+async fn backfill_file(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node_id: NodeID,
+    node: &Node,
+    dry_run: bool,
+    counts: &BackfillCounts,
+) -> Result<(), SetError> {
+    let address = node.address;
+    if recorded_on_node(repository, state, node_id, address.hash)
+        .await?
+        .is_some()
+    {
+        counts.present.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    if !dry_run {
+        let digest = immutable::sha256_of_stored(repository, address, node.size)
+            .await
+            .forward::<SetError>("hashing stored content")?;
+        record(repository, state, node_id, address.hash, digest, None).await?;
+    }
+    counts.recorded.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }

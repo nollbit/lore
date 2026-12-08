@@ -115,6 +115,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore file metadata clear`↴](#lore-file-metadata-clear)
 * [`lore file metadata get`↴](#lore-file-metadata-get)
 * [`lore file metadata set`↴](#lore-file-metadata-set)
+* [`lore file metadata sha256`↴](#lore-file-metadata-sha256)
 * [`lore file dependency`↴](#lore-file-dependency)
 * [`lore file dependency add`↴](#lore-file-dependency-add)
 * [`lore file dependency remove`↴](#lore-file-dependency-remove)
@@ -1633,6 +1634,7 @@ Manage metadata of a given file or directory
 * `clear` — Clear metadata for a staged file
 * `get` — Get metadata from a file
 * `set` — Set metadata on for a staged file
+* `sha256` — Record the SHA-256 of committed files whose metadata lacks it
 
 ## `lore file metadata clear`
 
@@ -1673,6 +1675,18 @@ Set metadata on for a staged file
 ###### **Options:**
 
 * `--binary` — Indicator that values are paths to files
+
+## `lore file metadata sha256`
+
+Record the SHA-256 of committed files whose metadata lacks it.
+
+Each file under the paths whose metadata records no SHA-256 for its current content gets one, computed from the stored content rather than the working tree. Files changed locally, which their commit records, and links are skipped. The records are staged. File metadata alone leaves the tree's hash unchanged, so commit them with `lore commit --force` unless other changes are staged, then push. With `--dry-run`, reports what it would record.
+
+**Usage:** `lore file metadata sha256 [paths]...`
+
+###### **Arguments:**
+
+* `<paths>` — Files and directories to record under, the whole tree where none are given
 
 ## `lore file dependency`
 

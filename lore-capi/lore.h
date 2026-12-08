@@ -3948,6 +3948,17 @@ typedef struct lore_branch_scope_event_data_t {
   uint8_t inherited;
 } lore_branch_scope_event_data_t;
 
+// Data for the event reporting what a backfill of SHA-256 records found.
+typedef struct lore_metadata_sha256_event_data_t {
+  // Files whose SHA-256 was recorded, or in a dry run would be.
+  uint64_t recorded;
+  // Files whose file metadata already records the SHA-256 of their content.
+  uint64_t present;
+  // Files left without a record: those changed locally, which a commit records, and those
+  // without stored content. Links count here too, and are not entered.
+  uint64_t skipped;
+} lore_metadata_sha256_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4476,6 +4487,8 @@ enum lore_event_id_t {
   LORE_EVENT_SCOPE_ARCHIVE,
   // The scope of a branch, which a branch create and a branch info report.
   LORE_EVENT_BRANCH_SCOPE,
+  // What a backfill of the SHA-256 records of files found.
+  LORE_EVENT_METADATA_SHA256,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4742,6 +4755,7 @@ typedef struct lore_event_t {
     struct lore_scope_event_data_t scope_rename;
     struct lore_scope_event_data_t scope_archive;
     struct lore_branch_scope_event_data_t branch_scope;
+    struct lore_metadata_sha256_event_data_t metadata_sha256;
   };
 } lore_event_t;
 
@@ -5319,6 +5333,13 @@ typedef struct lore_file_metadata_set_args_t {
   // Pointer to an array of entry counts per path
   struct lore_uint32_array_t entries;
 } lore_file_metadata_set_args_t;
+
+// Arguments for recording the SHA-256 of files whose file metadata records none for their
+// content.
+typedef struct lore_file_metadata_sha256_args_t {
+  // Files and directories to record under; empty for the whole tree
+  struct lore_string_array_t paths;
+} lore_file_metadata_sha256_args_t;
 
 // Arguments for resetting files to a revision, optionally deleting what the revision does not
 // hold.
@@ -9350,6 +9371,60 @@ int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
 void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
                                   const struct lore_file_metadata_set_args_t *args,
                                   struct lore_event_callback_config_t callback);
+
+// Record, in the file metadata of each file under the paths, or of every file where none are
+// given, the SHA-256 of its content where none is recorded for its current content address. The
+// digest is computed from the stored content, not the working tree. Files changed locally and
+// links are skipped. The records are staged for the next commit, which needs `force` where
+// nothing else is staged. A dry run reads and writes nothing.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Metadata Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+int32_t lore_file_metadata_sha256(const struct lore_global_args_t *globals,
+                                  const struct lore_file_metadata_sha256_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_metadata_sha256`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Metadata Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_METADATA_SHA256` | `lore_metadata_sha256_event_data_t` | Emitted once, with the files recorded, already recorded and skipped |
+void lore_file_metadata_sha256_async(const struct lore_global_args_t *globals,
+                                     const struct lore_file_metadata_sha256_args_t *args,
+                                     struct lore_event_callback_config_t callback);
 
 // Reset files to the state recorded in the current or target revision.
 //
