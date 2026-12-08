@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::StreamExt;
+use lore_base::lore_drain_tasks;
+use lore_base::lore_limit_drain_tasks;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
@@ -5706,6 +5708,14 @@ async fn apply_prepared_diff(
                     inherit,
                 )
                 .await?;
+                merge_metadata_only_changes(
+                    &repository,
+                    &changes,
+                    &state_base,
+                    &state_from,
+                    &state_staged,
+                )
+                .await?;
 
                 let metadata_hash = state_staged.metadata_hash();
                 let mut metadata = if metadata_hash.is_zero() {
@@ -5735,6 +5745,14 @@ async fn apply_prepared_diff(
                     state_from.clone(),
                     state_staged.clone(),
                     inherit,
+                )
+                .await?;
+                merge_metadata_only_changes(
+                    &repository,
+                    &changes,
+                    &state_base,
+                    &state_from,
+                    &state_staged,
                 )
                 .await?;
 
@@ -8994,6 +9012,139 @@ async fn merge_revision_metadata(
     );
 
     Ok(())
+}
+
+/// Copies onto `state_staged` the file metadata of each node `state_source` holds whose metadata
+/// differs from the node `state_base` holds at its path, where `changes` holds no change at that
+/// path and the staged node there holds the metadata of the base node, as [`merge_metadata_task`]
+/// copies it. Metadata both sides changed keeps the staged side's.
+async fn merge_metadata_only_changes(
+    repository: &Arc<RepositoryContext>,
+    changes: &[NodeChange],
+    state_base: &Arc<State>,
+    state_source: &Arc<State>,
+    state_staged: &Arc<State>,
+) -> Result<(), MergeError> {
+    let differing = state_source
+        .file_metadata_blobs_differing(repository, state_base)
+        .await
+        .forward_any::<MergeError>("comparing the file metadata of the merged revisions")?;
+    if differing.is_empty() {
+        return Ok(());
+    }
+    let changed: HashSet<&str> = changes
+        .iter()
+        .map(|change| change.path().as_str())
+        .collect();
+
+    let mut tasks = JoinSet::new();
+    let mut dispatched = Ok(());
+    for source_node in differing {
+        let path = match metadata_only_change(
+            repository,
+            &changed,
+            state_base,
+            state_source,
+            state_staged,
+            source_node,
+        )
+        .await
+        {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(err) => {
+                dispatched = Err(err);
+                break;
+            }
+        };
+        lore_spawn!(
+            tasks,
+            merge_metadata_task(
+                repository.clone(),
+                path,
+                state_source.clone(),
+                Some(source_node),
+                state_staged.clone(),
+            )
+            .map(|copied| copied.map(drop))
+        );
+        dispatched = lore_limit_drain_tasks!(
+            tasks,
+            METADATA_ONLY_TASKS,
+            MergeError::internal("task failed")
+        );
+        if dispatched.is_err() {
+            break;
+        }
+    }
+    let drained = lore_drain_tasks!(tasks, MergeError::internal("task failed"));
+    dispatched.and(drained)
+}
+
+/// The path of node `source_node` of `state_source` where its file metadata is a change
+/// [`merge_metadata_only_changes`] copies, and `None` where it is not.
+async fn metadata_only_change(
+    repository: &Arc<RepositoryContext>,
+    changed: &HashSet<&str>,
+    state_base: &State,
+    state_source: &State,
+    state_staged: &State,
+    source_node: NodeID,
+) -> Result<Option<RelativePath>, MergeError> {
+    let node = state_source
+        .node(repository.clone(), source_node)
+        .await
+        .forward_any::<MergeError>("reading a merged node")?;
+    if node.is_discarded() {
+        return Ok(None);
+    }
+    let Some(path) = state_source
+        .node_path_below(repository.clone(), source_node, ROOT_NODE)
+        .await
+        .forward_any::<MergeError>("naming a merged node")?
+    else {
+        return Ok(None);
+    };
+    if path.is_empty() || changed.contains(path.as_str()) {
+        return Ok(None);
+    }
+    let source_blob = file_metadata_at(repository, state_source, path.as_str()).await?;
+    let base_blob = file_metadata_at(repository, state_base, path.as_str()).await?;
+    let staged_blob = file_metadata_at(repository, state_staged, path.as_str()).await?;
+    Ok(
+        (base_blob.is_some() && staged_blob == base_blob && source_blob != base_blob)
+            .then_some(path),
+    )
+}
+
+/// Most metadata-only changes [`merge_metadata_only_changes`] copies at once.
+const METADATA_ONLY_TASKS: usize = 64;
+
+/// The file metadata blob of the node `state` holds at `path`, `None` where it holds none there.
+async fn file_metadata_at(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &str,
+) -> Result<Option<Hash>, MergeError> {
+    let Ok(found) = state.locate_node(repository.clone(), path).await else {
+        return Ok(None);
+    };
+    if !found.is_valid() {
+        return Ok(None);
+    }
+    let metadata_node = node::node_to_file_metadata(found.identity().node);
+    let block = state
+        .block_file_metadata(
+            repository.clone(),
+            NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .forward::<MergeError>("deserializing metadata block")?;
+    let blob = block
+        .read()
+        .node(NodeFileMetadata::index(metadata_node))
+        .metadata;
+    Ok(Some(blob))
 }
 
 pub async fn merge_metadata(

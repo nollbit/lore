@@ -24,13 +24,17 @@ use zerocopy::IntoBytes;
 
 use super::instance::Edit;
 use super::instance::Instance;
+use super::instance::cherry_pick;
 use super::instance::commit;
 use super::instance::commit_edits;
+use super::instance::create_branch;
 use super::instance::current;
+use super::instance::merge_branch;
 use super::instance::node_at;
 use super::instance::revision_state;
 use super::instance::run;
 use super::instance::stage;
+use super::instance::switch_to;
 use super::instance::write;
 
 const TREE: [&str; 2] = ["Top.txt", "Dir/a.txt"];
@@ -389,3 +393,96 @@ async fn a_backfill_records_empty_files_and_files_of_several_fragments() {
     .await;
 }
 
+/// Commits a backfill of the files committed without records on a branch `feature` made from the
+/// main branch, then switches back to the main branch and commits `main` on it. Answers the
+/// backfill's revision.
+async fn backfill_on_a_branch(instance: &Instance, main: &[Edit]) -> Hash {
+    commit_without_records(instance).await;
+    create_branch(instance, "feature").await;
+    assert_eq!(backfill(instance, &[]).await, counts(2, 0, 0));
+    let backfilled = commit(instance, "Backfill")
+        .await
+        .expect("The commit succeeds");
+    switch_to(instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+    commit_edits(instance, main, "Main").await;
+    backfilled
+}
+
+/// A merge of a branch whose only change is a backfill, into a branch that changed another file,
+/// carries the backfilled records, and keeps the record of a file the branch merged onto changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_carries_a_backfill_into_a_branch_that_changed_another_file() {
+    run(
+        "a_merge_carries_a_backfill_into_a_branch_that_changed_another_file",
+        &TREE,
+        |instance| async move {
+            backfill_on_a_branch(&instance, &[Edit::Write("Other.txt", "main")]).await;
+            assert!(
+                merge_branch(&instance, "feature").await,
+                "the merge committed"
+            );
+            let merged = current(&instance).await;
+            for path in TREE {
+                assert_eq!(
+                    recorded(&instance, merged, path).await,
+                    Some(immutable::sha256(path.as_bytes())),
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                recorded(&instance, merged, "Other.txt").await,
+                Some(immutable::sha256(b"main"))
+            );
+        },
+    )
+    .await;
+}
+
+/// A merge of a backfill into a branch that changed one of the backfilled files keeps that file's
+/// own content and record, and carries the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_of_a_backfill_keeps_the_record_of_a_file_the_target_changed() {
+    run(
+        "a_merge_of_a_backfill_keeps_the_record_of_a_file_the_target_changed",
+        &TREE,
+        |instance| async move {
+            backfill_on_a_branch(&instance, &[Edit::Write("Top.txt", "main")]).await;
+            assert!(
+                merge_branch(&instance, "feature").await,
+                "the merge committed"
+            );
+            let merged = current(&instance).await;
+            assert_eq!(
+                recorded(&instance, merged, "Top.txt").await,
+                Some(immutable::sha256(b"main"))
+            );
+            assert_eq!(
+                recorded(&instance, merged, "Dir/a.txt").await,
+                Some(immutable::sha256(b"Dir/a.txt"))
+            );
+        },
+    )
+    .await;
+}
+
+/// A cherry-pick of a revision whose only change is a backfill carries the backfilled records.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cherry_pick_carries_a_backfill() {
+    run(
+        "a_cherry_pick_carries_a_backfill",
+        &TREE,
+        |instance| async move {
+            let backfilled =
+                backfill_on_a_branch(&instance, &[Edit::Write("Other.txt", "main")]).await;
+            let picked = cherry_pick(&instance, backfilled, "Picked").await;
+            for path in TREE {
+                assert_eq!(
+                    recorded(&instance, picked, path).await,
+                    Some(immutable::sha256(path.as_bytes())),
+                    "{path}"
+                );
+            }
+        },
+    )
+    .await;
+}

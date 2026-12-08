@@ -29,6 +29,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -3810,10 +3811,43 @@ impl State {
         repository: &Arc<RepositoryContext>,
         other: &State,
     ) -> Result<bool, StateError> {
+        let mut matched = true;
+        self.visit_file_metadata_differences(repository, other, |_| {
+            matched = false;
+            ControlFlow::Break(())
+        })
+        .await?;
+        Ok(matched)
+    }
+
+    /// Each node of this State whose file metadata blob differs from the one the node at its index
+    /// in `other` holds, compared as [`Self::file_metadata_blobs_match`] compares them.
+    pub(crate) async fn file_metadata_blobs_differing(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+    ) -> Result<Vec<NodeID>, StateError> {
+        let mut differing = Vec::new();
+        self.visit_file_metadata_differences(repository, other, |node| {
+            differing.push(node);
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok(differing)
+    }
+
+    /// Hands `visit` each node index at which this State and `other` hold different file metadata
+    /// blobs, in index order, until it breaks.
+    async fn visit_file_metadata_differences(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        other: &State,
+        mut visit: impl FnMut(NodeID) -> ControlFlow<()> + Send,
+    ) -> Result<(), StateError> {
         let mine = self.tree(repository.clone()).await?;
         let theirs = other.tree(repository.clone()).await?;
         if mine.hash_file_metadata == theirs.hash_file_metadata {
-            return Ok(true);
+            return Ok(());
         }
         let mine_addresses = self
             .file_metadata_addresses(
@@ -3853,13 +3887,15 @@ impl State {
                     block.read().node(node_index).metadata
                 })
             };
-            if (0..BLOCK_NODE_FILE_METADATA_COUNT)
-                .any(|node_index| blob(&mine_block, node_index) != blob(&theirs_block, node_index))
-            {
-                return Ok(false);
+            for node_index in 0..BLOCK_NODE_FILE_METADATA_COUNT {
+                if blob(&mine_block, node_index) != blob(&theirs_block, node_index)
+                    && visit(NodeBlock::node_id(block_index, node_index)).is_break()
+                {
+                    return Ok(());
+                }
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
