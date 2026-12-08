@@ -1962,8 +1962,9 @@ async fn clone_materialize_hold(ctx: &CloneContext) -> Result<bool, CloneError> 
     Ok(true)
 }
 
-/// Caches `state`'s own records, and with `file_metadata` its file metadata blocks, in a task of
-/// its own ([`State::cache_fragments`]).
+/// Caches `state`'s own records, and with `file_metadata` its file metadata blocks and those of
+/// the states its links pin, in a task of its own ([`State::cache_fragments`],
+/// [`State::cache_linked_file_metadata`]). Only caching `state`'s own fails the task.
 fn spawn_fragment_cache(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
@@ -1971,7 +1972,15 @@ fn spawn_fragment_cache(
 ) -> tokio::task::JoinHandle<Result<(), crate::state::StateError>> {
     let repository = repository.clone();
     let state = state.clone();
-    lore_spawn!(async move { state.cache_fragments(repository, file_metadata).await })
+    lore_spawn!(async move {
+        let cached = state
+            .cache_fragments(repository.clone(), file_metadata)
+            .await;
+        if file_metadata {
+            state.cache_linked_file_metadata(repository).await;
+        }
+        cached
+    })
 }
 
 /// Clones onto a provider that holds its state in a `State`: [`clone_materialize_hold`], then,

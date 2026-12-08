@@ -6959,6 +6959,56 @@ impl State {
         Ok(())
     }
 
+    /// Caches this state's file metadata blocks and those of the states its links pin
+    /// ([`Self::cache_fragments`], [`Self::cache_linked_file_metadata`]), for a state a command
+    /// materializes into a working tree, so staging and committing in it work without the remote.
+    /// Best effort, and nothing in a dry run.
+    pub(crate) async fn cache_for_offline_work(&self, repository: Arc<RepositoryContext>) {
+        if execution_context().globals().dry_run() {
+            return;
+        }
+        if let Err(err) = self.cache_fragments(repository.clone(), true).await {
+            lore_debug!("Not caching file metadata blocks: {err}");
+        }
+        self.cache_linked_file_metadata(repository).await;
+    }
+
+    /// Caches, as [`Self::cache_fragments`] does with `file_metadata`, the state each link of this
+    /// state pins, and the states their links pin in turn, so staging and committing below a link
+    /// work without the remote. Best effort: a state that cannot be read or cached is skipped.
+    pub(crate) async fn cache_linked_file_metadata(&self, repository: Arc<RepositoryContext>) {
+        let mut seen = HashSet::new();
+        let mut pending = match self.link_list(repository.clone()).await {
+            Ok(links) => vec![(repository, links)],
+            Err(err) => {
+                lore_debug!("Not caching linked file metadata, the link list is unreadable: {err}");
+                return;
+            }
+        };
+        while let Some((parent, links)) = pending.pop() {
+            for link in links {
+                if link.signature.is_zero() || !seen.insert((link.repository, link.signature)) {
+                    continue;
+                }
+                let context = parent.to_link_context(link.repository).await;
+                let cached = async {
+                    let state = State::deserialize(context.clone(), link.signature).await?;
+                    state.cache_fragments(context.clone(), true).await?;
+                    state.link_list(context.clone()).await
+                }
+                .await;
+                match cached {
+                    Ok(nested) => pending.push((context, nested)),
+                    Err(err) => lore_debug!(
+                        "Not caching the file metadata of {} at {}: {err}",
+                        link.repository,
+                        link.signature
+                    ),
+                }
+            }
+        }
+    }
+
     pub async fn revision_metadata(
         &self,
         repository: Arc<RepositoryContext>,

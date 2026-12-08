@@ -180,8 +180,8 @@ pub struct LoreRepositoryCloneArgs {
 ///
 /// A clone needs the remote, so the offline flag does not keep it from connecting: it prepares the
 /// clone for working offline instead. A clone that writes its files caches every file metadata
-/// block of the cloned revision, which staging and committing write to, so both work without the
-/// remote. With the offline or the cache flag it fails if it cannot; without, a block it could not
+/// block of the cloned revision and of the revisions its links pin, which staging and committing
+/// write to, so both work without the remote. With the offline or the cache flag it fails if it cannot; without, a block it could not
 /// cache is read from the remote when a command needs it, as a bare or virtual clone, which writes
 /// no files, reads them all.
 ///

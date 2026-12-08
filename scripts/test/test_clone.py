@@ -310,6 +310,25 @@ def test_clone_keeps_file_metadata_blocks_for_offline_commit(new_lore_repo, flag
     clone.write_commit_push("Change", {"tracked.txt": "changed\n"}, offline=True)
 
 
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_clone_keeps_linked_file_metadata_blocks_for_offline_commit(new_lore_repo):
+    """A plain clone keeps the file metadata blocks of the revision a link pins, as it keeps its
+    own, so staging and committing a new file below the link work offline after it."""
+    repo: Lore = new_lore_repo()
+    link_repo: Lore = new_lore_repo(repo.name + "_link")
+    repo.write_commit_push("Base", {"top.txt": "top\n"})
+    link_repo.write_commit_push("Linked", {"linked.txt": "linked\n"})
+    repo.link_add("Lib", link_repo.get_id(), "/")
+    repo.commit("Add link")
+    repo.push()
+
+    clone: Lore = repo.clone()
+    clone.write_files({"Lib/new.txt": "new below the link\n"})
+    clone.stage(".", scan=True, offline=True)
+    clone.commit("Below the link", offline=True)
+
+
 @pytest.mark.smoke
 def test_failed_clone_sends_no_clone_end_event(new_lore_repo, scratch_dir):
     """Cloning that fails to write a file fails the command and sends no repositoryCloneEnd

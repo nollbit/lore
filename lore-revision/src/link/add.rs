@@ -480,6 +480,8 @@ pub async fn add(
         })
         .send();
 
+        link_state.cache_for_offline_work(link.clone()).await;
+
         let stats = Arc::new(CloneStats::default());
         let clone_states = link.filter.mount_states(&clone_path);
         let clone_ctx = CloneContext {

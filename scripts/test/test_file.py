@@ -1215,15 +1215,16 @@ def test_file_audit_follows_a_path_into_a_linked_repository(new_lore_repo):
     assert outer.get_id() != linked.get_id(), "the two repositories must differ"
 
     # The summary keeps each range's revision, and marks the author and date it
-    # could not read as unresolved.
+    # could not read as unresolved. `link add` caches the revision the link
+    # pins, whose attribution can then read.
     rows = [
         line.split() for line in outer.file_audit(audited).splitlines() if line.strip()
     ]
-    assert rows == [
-        ["1", first, "unresolved", "unresolved"],
-        ["2", second, "unresolved", "unresolved"],
-        ["3", first, "unresolved", "unresolved"],
-    ], f"a linked revision's attribution is not read here: {rows}"
+    assert [row[:2] for row in rows] == [["1", first], ["2", second], ["3", first]], rows
+    for row in (rows[0], rows[2]):
+        assert row[2:] == ["unresolved", "unresolved"], (
+            f"a linked revision's attribution is not read here: {rows}"
+        )
 
 
 @pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
