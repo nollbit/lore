@@ -788,8 +788,12 @@ pub fn sha256(content: &[u8]) -> Hash {
     sha256_hash(ring::digest::digest(&ring::digest::SHA256, content))
 }
 
-/// The SHA-256 of the `size` bytes `repository`'s store holds under `address`, read a window at a
-/// time, and fetched from the remote where the local store holds them no longer.
+/// Chunks a stream [`sha256_of_stored`] hashes holds ahead of the digest.
+const SHA256_STREAM_DEPTH: usize = 4;
+
+/// The SHA-256 of the `size` bytes `repository`'s store holds under `address`, streamed in content
+/// order through one walk of its fragment tree, and fetched from the remote where the local store
+/// holds them no longer. Zero bytes are not read.
 pub async fn sha256_of_stored(
     repository: &Arc<RepositoryContext>,
     address: Address,
@@ -797,33 +801,29 @@ pub async fn sha256_of_stored(
 ) -> Result<Hash, ImmutableError> {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     if size != 0 {
-        let source = ContentSource::stored(
-            repository.immutable_store(),
-            repository.id,
+        let options = read_options_from_repository(repository);
+        let (fragment, buffer) = load_root(repository.clone(), address, options).await?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(SHA256_STREAM_DEPTH);
+        let streamed = stream_root(
+            repository.clone(),
             address,
-            size,
-            read_options_from_repository(repository),
-            resolve_session(repository),
-        );
-        let (handle, _) = source.open_once().await.map_err(|err| {
-            ImmutableError::internal_with_context(err, &format!("opening {address} to hash"))
-        })?;
-        let window = size.min(lore_storage::FRAGMENT_SIZE_THRESHOLD as u64) as usize;
-        let mut buffer = bytes::BytesMut::zeroed(window);
-        let mut offset = 0;
-        while offset < size {
-            let want = (size - offset).min(window as u64) as usize;
-            buffer = handle
-                .read_window(lore_storage::WindowRead::new(buffer, 0, want), offset)
-                .await
-                .map_err(|err| {
-                    ImmutableError::internal_with_context(
-                        err,
-                        &format!("reading {address} to hash"),
-                    )
-                })?;
-            digest.update(&buffer[..want]);
-            offset += want as u64;
+            fragment,
+            buffer,
+            None,
+            options,
+            sender,
+        )
+        .await?;
+        let mut hashed = 0u64;
+        while let Some(chunk) = receiver.recv().await {
+            let chunk = chunk.forward_with::<ImmutableError, _>(|| format!("hashing {address}"))?;
+            digest.update(&chunk);
+            hashed += chunk.len() as u64;
+        }
+        if hashed != size || streamed != size {
+            return Err(ImmutableError::internal(format!(
+                "hashing {address}: read {hashed} of {size} bytes"
+            )));
         }
     }
     Ok(sha256_hash(digest.finish()))
