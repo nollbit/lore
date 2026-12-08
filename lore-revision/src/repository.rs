@@ -262,7 +262,7 @@ impl RepositoryConfig {
     pub fn set_value(&mut self, key: &str, value: &str) -> Result<(), InvalidArguments> {
         match key {
             "vfs.sha256_xattr" => {
-                let on = value.parse::<bool>().map_err(|_| InvalidArguments {
+                let on = value.parse::<bool>().map_err(|_not_bool| InvalidArguments {
                     reason: format!("vfs.sha256_xattr is true or false, not '{value}'"),
                 })?;
                 self.vfs.get_or_insert_default().set_sha256_xattr(on)
