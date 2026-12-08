@@ -407,9 +407,7 @@ fn plant(external: &TempDir, files: &[(&str, &[u8])]) {
 /// `revisions`, whose tree records file metadata.
 // The CREATEs go through the mount, as a user's do.
 #[allow(clippy::disallowed_methods)]
-async fn create_max_allocations(
-    revisions: &[&[(&str, &[u8])]],
-) -> u64 {
+async fn create_max_allocations(revisions: &[&[(&str, &[u8])]]) -> u64 {
     const ROUNDS: usize = 8;
     let external = TempDir::new("lore-fuse-allocations-metadata-");
     let m = Box::pin(mount_writable_over_revisions(&external, revisions)).await;
