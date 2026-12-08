@@ -10975,10 +10975,11 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 // Clone a remote repository to a local path.
 //
 // A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
-// prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
-// its files caches every file metadata block of the cloned revision, which staging and committing
-// write to, so both work without the remote, and fails if it cannot. A bare or virtual clone writes
-// no files and reads them from the remote when a call needs them.
+// prepares the clone for working offline instead. A clone that writes its files caches every file
+// metadata block of the cloned revision, which staging and committing write to, so both work
+// without the remote. With `offline` or `cache` it fails if it cannot; without, a block it could
+// not cache is read from the remote when a call needs it, as a bare or virtual clone, which
+// writes no files, reads them all.
 //
 // # Events
 //

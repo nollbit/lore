@@ -352,9 +352,9 @@ pub struct CloneOptions {
     pub dependency_recursive: bool,
     /// Maximum dependency traversal depth. 0 means unlimited.
     pub dependency_depth_limit: u32,
-    /// Where the clone writes its files, cache every file metadata block of the cloned revision,
-    /// which staging and committing write to, so both work without the remote, and fail the clone
-    /// if that fails.
+    /// Fail the clone where it writes its files and cannot cache every file metadata block of the
+    /// cloned revision, which such a clone caches either way, so staging and committing work
+    /// without the remote.
     pub cache_file_metadata: bool,
     /// Fragments the new instance's store holds before eviction removes some; 0 takes the default
     pub max_capacity: u64,
@@ -2026,11 +2026,7 @@ async fn clone_materialize(
             CloneStats::send_progress_event,
         );
 
-        cache_task = Some(spawn_fragment_cache(
-            &repository,
-            &state,
-            options.cache_file_metadata,
-        ));
+        cache_task = Some(spawn_fragment_cache(&repository, &state, true));
 
         clone_result = clone_in_path(ctx).await;
     }
