@@ -3957,7 +3957,8 @@ typedef struct lore_metadata_sha256_event_data_t {
   // Files whose file metadata already records the SHA-256 of their content.
   uint64_t present;
   // Files left without a record: those changed locally, which a commit records, and those
-  // without stored content. Links count here too, and are not entered.
+  // without stored content, which an empty file is not. Links count here too, and are not
+  // entered.
   uint64_t skipped;
 } lore_metadata_sha256_event_data_t;
 

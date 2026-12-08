@@ -52,7 +52,7 @@ async fn status_files(
     });
     LORE_CONTEXT
         .scope(
-            execution,
+            execution.clone(),
             status_boxed(
                 instance.repository.clone(),
                 paths,
@@ -69,6 +69,7 @@ async fn status_files(
         )
         .await
         .expect("The status succeeds");
+    execution.dispatcher.drain().await;
     let mut files = std::mem::take(&mut *files.lock());
     files.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
     files
